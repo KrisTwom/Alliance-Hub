@@ -766,7 +766,7 @@ async function handleWar(supabase: ReturnType<typeof db>, action: string, data: 
       if (key === 'daily_cap_per_character' && (raw === null || raw === '' || raw === undefined)) value = null;
       else {
         const n = int(raw);
-        const range: Record<string, [number, number]> = { callout_window_minutes: [1, 120], evidence_retention_days: [7, 365], daily_cap_per_character: [1, 100000] };
+        const range: Record<string, [number, number]> = { evidence_retention_days: [7, 365], daily_cap_per_character: [1, 100000] };
         if (!range[key]) return { error: 'Unknown setting' };
         if (!Number.isInteger(n) || n < range[key][0] || n > range[key][1]) return { error: `Value must be a whole number from ${range[key][0]} to ${range[key][1]}` };
         value = n;
@@ -774,6 +774,32 @@ async function handleWar(supabase: ReturnType<typeof db>, action: string, data: 
       const { error } = await warDb().from('war_config').upsert({ key, value, updated_at: new Date().toISOString(), updated_by: 'hub:' + actor }, { onConflict: 'key' });
       if (error) throw error;
       await warRpc('war_log_audit', { p_actor: 'hub:' + actor, p_action: 'set_config', p_target_type: 'config', p_target_id: key, p_details: { value } });
+      return { ok: true };
+    }
+
+    // Diminishing returns: per character per UTC day, base points are credited band by band.
+    // Stored as war_config 'diminishing_returns' = { enabled, tiers: [{ upto, pct }, ..., { upto: null, pct }] }.
+    // The bot reads it; it is OFF until a super admin turns it on.
+    case 'war_set_diminishing': {
+      const actor = await requireWar(supabase, data, 'super');
+      const rawTiers = Array.isArray(data.tiers) ? data.tiers : [];
+      if (rawTiers.length < 1 || rawTiers.length > 8) return { error: 'Use between 1 and 8 tiers' };
+      const tiers: { upto: number | null; pct: number }[] = [];
+      let prev = 0;
+      for (let i = 0; i < rawTiers.length; i++) {
+        const t: any = rawTiers[i];
+        const pct = int(t?.pct);
+        if (!Number.isInteger(pct) || pct < 1 || pct > 100) return { error: `Tier ${i + 1}: the rate must be a whole number from 1 to 100` };
+        if (i === rawTiers.length - 1) { tiers.push({ upto: null, pct }); break; }
+        const upto = int(t?.upto);
+        if (!Number.isInteger(upto) || upto <= prev || upto > 100000) return { error: `Tier ${i + 1}: "up to" must be a whole number above the previous tier (${prev})` };
+        tiers.push({ upto, pct });
+        prev = upto;
+      }
+      const value = { enabled: data.enabled === true, tiers };
+      const { error } = await warDb().from('war_config').upsert({ key: 'diminishing_returns', value, updated_at: new Date().toISOString(), updated_by: 'hub:' + actor }, { onConflict: 'key' });
+      if (error) throw error;
+      await warRpc('war_log_audit', { p_actor: 'hub:' + actor, p_action: 'set_diminishing', p_target_type: 'config', p_target_id: 'diminishing_returns', p_details: value });
       return { ok: true };
     }
 

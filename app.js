@@ -5606,6 +5606,10 @@ async function warSettingsModal() {
   if (!body) return;
   if (!cfg) { body.innerHTML = `<div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">Close</button></div>`; return; }
   _warCfg = cfg;
+  const drRow = cfg.config.find(c => c.key === 'diminishing_returns');
+  _warDR = drRow && drRow.value && Array.isArray(drRow.value.tiers) && drRow.value.tiers.length
+    ? { enabled: !!drRow.value.enabled, tiers: drRow.value.tiers.map(t => ({ upto: t.upto, pct: t.pct })) }
+    : { enabled: false, tiers: [{ upto: 50, pct: 100 }, { upto: 100, pct: 60 }, { upto: 150, pct: 25 }, { upto: null, pct: 10 }] };
   const val = k => { const r = cfg.config.find(c => c.key === k); return r && r.value !== null ? r.value : ''; };
   const list = (rows, keyCol, kind) => `<div class="table-scroll"><table class="data-table"><thead><tr><th>Name</th>${kind === 'enemy' ? '<th>Pts</th>' : ''}<th>Aliases</th><th></th></tr></thead><tbody>
     ${rows.map(r => `<tr style="${r.active ? '' : 'opacity:.5'}"><td>${escHtml(r.display)} <span style="color:var(--text-muted);font-size:.75rem">(${escHtml(r[keyCol])})</span></td>${kind === 'enemy' ? `<td>${r.points}</td>` : ''}<td style="font-size:.8rem">${escHtml((r.aliases || []).join(', '))}</td>
@@ -5620,12 +5624,57 @@ async function warSettingsModal() {
     ${_wq('Maps')}${list(cfg.maps, 'map_key', 'map')}
     ${_wq('Bot rules')}
     <div style="display:flex;gap:.5rem;flex-wrap:wrap">
-      <div><label class="form-label">Callout window (min)</label><input class="form-input" id="wc-win" type="number" style="width:120px" value="${escHtml(String(val('callout_window_minutes')))}"></div>
       <div><label class="form-label">Keep evidence (days)</label><input class="form-input" id="wc-ret" type="number" style="width:120px" value="${escHtml(String(val('evidence_retention_days')))}"></div>
       <div><label class="form-label">Daily cap / character (blank = none)</label><input class="form-input" id="wc-cap" type="number" style="width:160px" value="${escHtml(String(val('daily_cap_per_character')))}"></div>
     </div>
     <button class="btn btn-sm btn-primary" style="margin-top:.4rem" onclick="_warSaveCfg()">Save rules</button>
+    ${_wq('Diminishing returns')}
+    <div style="font-size:.82rem;color:var(--text-secondary);margin-bottom:.5rem">Counts the base points a character has earned from screenshots today (resets at 00:00 UTC). Points that fall inside a band are credited at that band's rate. Mass awards and adjustments are never reduced.</div>
+    <label style="display:flex;gap:.5rem;align-items:center;font-size:.85rem;margin-bottom:.5rem"><input type="checkbox" id="dr-on" ${_warDR.enabled ? 'checked' : ''}> Enabled</label>
+    <div id="dr-rows"></div>
+    <div style="display:flex;gap:.5rem;margin-top:.4rem"><button class="btn btn-sm btn-secondary" onclick="_warDRAdd()">➕ Add tier</button><button class="btn btn-sm btn-primary" onclick="_warSaveDR()">Save diminishing returns</button></div>
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">Close</button></div>`;
+  _warDRRender();
+}
+// ── Diminishing returns editor ──
+let _warDR = { enabled: false, tiers: [] };
+function _warDRRender() {
+  const box = document.getElementById('dr-rows');
+  if (!box) return;
+  const t = _warDR.tiers;
+  box.innerHTML = t.map((r, i) => {
+    const last = i === t.length - 1;
+    const from = i === 0 ? 0 : (Number(t[i - 1].upto) || 0) + 1;
+    return `<div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-bottom:.35rem">
+      <span style="min-width:150px;font-size:.85rem">${last ? `${from}+ points` : `${from} up to`}</span>
+      ${last ? '' : `<input class="form-input" id="dr-up-${i}" type="number" min="1" step="1" style="width:90px" value="${escHtml(String(r.upto ?? ''))}" onchange="_warDRSync()">`}
+      <span style="font-size:.85rem">earns</span>
+      <input class="form-input" id="dr-pct-${i}" type="number" min="1" max="100" step="1" style="width:80px" value="${escHtml(String(r.pct))}"> <span style="font-size:.85rem">%</span>
+      ${t.length > 1 ? `<button class="btn btn-sm btn-secondary" onclick="_warDRRemove(${i})">✕</button>` : ''}
+    </div>`;
+  }).join('');
+}
+function _warDRRead() {
+  const on = document.getElementById('dr-on');
+  if (on) _warDR.enabled = on.checked;
+  _warDR.tiers = _warDR.tiers.map((r, i) => {
+    const up = document.getElementById('dr-up-' + i), pc = document.getElementById('dr-pct-' + i);
+    return { upto: i === _warDR.tiers.length - 1 ? null : (up ? up.value : r.upto), pct: pc ? pc.value : r.pct };
+  });
+}
+function _warDRSync() { _warDRRead(); _warDRRender(); } // the "from" labels follow the previous tier's limit
+function _warDRAdd() {
+  _warDRRead();
+  const t = _warDR.tiers, prev = t.length > 1 ? Number(t[t.length - 2].upto) || 0 : 0;
+  t.splice(t.length - 1, 0, { upto: prev + 50, pct: t[t.length - 1].pct });
+  _warDRRender();
+}
+function _warDRRemove(i) { _warDRRead(); _warDR.tiers.splice(i, 1); _warDRRender(); }
+async function _warSaveDR() {
+  _warDRRead();
+  const tiers = _warDR.tiers.map(r => ({ upto: r.upto === null || r.upto === '' ? null : Number(r.upto), pct: Number(r.pct) }));
+  const res = await _warCall('war_set_diminishing', { enabled: _warDR.enabled, tiers });
+  if (res) toast('Saved. The bot picks it up within a few minutes.', 'success');
 }
 async function _warSaveEmails() {
   const emails = String(document.getElementById('ws-emails').value).split(/[\s,;]+/).filter(Boolean);
@@ -5634,7 +5683,7 @@ async function _warSaveEmails() {
 }
 async function _warSaveCfg() {
   const v = id => document.getElementById(id).value.trim();
-  for (const [key, value] of [['callout_window_minutes', v('wc-win')], ['evidence_retention_days', v('wc-ret')], ['daily_cap_per_character', v('wc-cap') || null]]) {
+  for (const [key, value] of [['evidence_retention_days', v('wc-ret')], ['daily_cap_per_character', v('wc-cap') || null]]) {
     if (!(await _warCall('war_set_config', { key, value }))) return;
   }
   toast('Saved.', 'success');
