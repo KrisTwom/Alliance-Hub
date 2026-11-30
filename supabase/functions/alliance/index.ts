@@ -2939,8 +2939,15 @@ async function diffInventory(supabase: ReturnType<typeof db>, runId: string, bos
 async function getInventory(supabase: ReturnType<typeof db>, email: string) {
   if (!(await isAdmin(supabase, email))) return { error: 'Unauthorized' };
 
-  const { data: rows, error: ie } = await supabase.from('inventory').select('inv_id, run_id, boss, item_name, qty, dropped_at, status');
+  // Run notes (what a Drops Handler typed when confirming the run, e.g. "5/3/7") are shown beside each
+  // drop in the inventory item modal. Only runs that actually have notes are fetched.
+  const [{ data: rows, error: ie }, { data: noteRows }] = await Promise.all([
+    supabase.from('inventory').select('inv_id, run_id, boss, item_name, qty, dropped_at, status'),
+    supabase.from('runs').select('run_id, notes').not('notes', 'is', null).neq('notes', ''),
+  ]);
   if (ie) throw ie;
+  const notesByRun: Record<string, string> = {};
+  (noteRows || []).forEach((r: { run_id: string; notes: string }) => { notesByRun[r.run_id] = r.notes; });
   const countsByRun = await getParticipantCountsByRun(supabase);
   const runMap: Record<string, { participantCount: number }> = {};
   Object.entries(countsByRun).forEach(([runId, n]) => { runMap[runId] = { participantCount: n }; });
@@ -2957,6 +2964,7 @@ async function getInventory(supabase: ReturnType<typeof db>, email: string) {
       qty: Number(r.qty) || 1, droppedAt: r.dropped_at || '',
       status: r.status,
       participantCount: runMap[r.run_id]?.participantCount || 0,
+      notes: notesByRun[r.run_id] || '',
     });
   });
 
