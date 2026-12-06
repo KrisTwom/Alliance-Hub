@@ -5610,6 +5610,8 @@ async function warSettingsModal() {
   _warDR = drRow && drRow.value && Array.isArray(drRow.value.tiers) && drRow.value.tiers.length
     ? { enabled: !!drRow.value.enabled, tiers: drRow.value.tiers.map(t => ({ upto: t.upto, pct: t.pct })) }
     : { enabled: false, tiers: [{ upto: 50, pct: 100 }, { upto: 100, pct: 60 }, { upto: 150, pct: 25 }, { upto: null, pct: 10 }] };
+  const oaRow = cfg.config.find(c => c.key === 'ocr_auto');
+  _warOA = { enabled: !!(oaRow && oaRow.value && oaRow.value.enabled), minConf: Number(oaRow && oaRow.value && oaRow.value.min_conf) || 0.9 };
   const val = k => { const r = cfg.config.find(c => c.key === k); return r && r.value !== null ? r.value : ''; };
   const list = (rows, keyCol, kind) => `<div class="table-scroll"><table class="data-table"><thead><tr><th>Name</th>${kind === 'enemy' ? '<th>Pts</th>' : ''}<th>Aliases</th><th></th></tr></thead><tbody>
     ${rows.map(r => `<tr style="${r.active ? '' : 'opacity:.5'}"><td>${escHtml(r.display)} <span style="color:var(--text-muted);font-size:.75rem">(${escHtml(r[keyCol])})</span></td>${kind === 'enemy' ? `<td>${r.points}</td>` : ''}<td style="font-size:.8rem">${escHtml((r.aliases || []).join(', '))}</td>
@@ -5633,8 +5635,20 @@ async function warSettingsModal() {
     <label style="display:flex;gap:.5rem;align-items:center;font-size:.85rem;margin-bottom:.5rem"><input type="checkbox" id="dr-on" ${_warDR.enabled ? 'checked' : ''}> Enabled</label>
     <div id="dr-rows"></div>
     <div style="display:flex;gap:.5rem;margin-top:.4rem"><button class="btn btn-sm btn-secondary" onclick="_warDRAdd()">➕ Add tier</button><button class="btn btn-sm btn-primary" onclick="_warSaveDR()">Save diminishing returns</button></div>
+    ${_wq('OCR auto-accept')}
+    <div style="font-size:.82rem;color:var(--text-secondary);margin-bottom:.5rem">When on, the bot reads the enemy from the screenshot and skips the dropdown if it is at least this sure. Anything less sure (or flagged as a duplicate, crop or odd shape) still asks the player. Use <code>!ocrstats</code> in war mod to see accuracy by confidence before lowering this.</div>
+    <label style="display:flex;gap:.5rem;align-items:center;font-size:.85rem;margin-bottom:.5rem"><input type="checkbox" id="oa-on" ${_warOA.enabled ? 'checked' : ''}> Enabled</label>
+    <div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.4rem"><span style="font-size:.85rem">Minimum confidence</span><input class="form-input" id="oa-conf" type="number" min="50" max="99" step="1" style="width:80px" value="${escHtml(String(Math.round(_warOA.minConf * 100)))}"><span style="font-size:.85rem">%</span></div>
+    <button class="btn btn-sm btn-primary" onclick="_warSaveOA()">Save OCR auto-accept</button>
     <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">Close</button></div>`;
   _warDRRender();
+}
+// ── OCR auto-accept ──
+let _warOA = { enabled: false, minConf: 0.9 };
+async function _warSaveOA() {
+  const pct = Number(document.getElementById('oa-conf').value);
+  const res = await _warCall('war_set_ocr_auto', { enabled: document.getElementById('oa-on').checked, minConf: pct / 100 });
+  if (res) toast('Saved. The bot picks it up within a few minutes.', 'success');
 }
 // ── Diminishing returns editor ──
 let _warDR = { enabled: false, tiers: [] };

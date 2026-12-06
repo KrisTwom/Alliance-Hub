@@ -803,6 +803,19 @@ async function handleWar(supabase: ReturnType<typeof db>, action: string, data: 
       return { ok: true };
     }
 
+    // OCR auto-accept: the bot skips the dropdowns for screenshots it reads with at least min_conf confidence.
+    // Stored as war_config 'ocr_auto' = { enabled, min_conf }. OFF until a super admin turns it on.
+    case 'war_set_ocr_auto': {
+      const actor = await requireWar(supabase, data, 'super');
+      const minConf = Number(data.minConf);
+      if (!Number.isFinite(minConf) || minConf < 0.5 || minConf > 0.99) return { error: 'Minimum confidence must be between 50% and 99%' };
+      const value = { enabled: data.enabled === true, min_conf: Math.round(minConf * 100) / 100 };
+      const { error } = await warDb().from('war_config').upsert({ key: 'ocr_auto', value, updated_at: new Date().toISOString(), updated_by: 'hub:' + actor }, { onConflict: 'key' });
+      if (error) throw error;
+      await warRpc('war_log_audit', { p_actor: 'hub:' + actor, p_action: 'set_ocr_auto', p_target_type: 'config', p_target_id: 'ocr_auto', p_details: value });
+      return { ok: true };
+    }
+
     default:
       return { error: 'Unknown war action: ' + action };
   }
