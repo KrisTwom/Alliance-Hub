@@ -80,7 +80,7 @@ const BOSS_CATEGORIES = [
       { name: 'Darlene',    points: 4,  emoji: '🪴' },
       { name: 'Caligo',     points: 25, emoji: '🪴' },
       { name: 'Platanista', points: 20, emoji: '🐳' },
-      { name: 'Siege',      points: 5, emoji: '🏰' },
+      { name: 'Siege',      points: 50, emoji: '🏰' },
     ]
   },
   {
@@ -596,14 +596,16 @@ async function handleWar(supabase: ReturnType<typeof db>, action: string, data: 
       return await warRpc('war_get_character_summaries', { p_char_ids: ids });
     }
 
-    // Own characters' history, or any character for admins.
+    // Recent history of any character, readable by every signed-in member (opened by clicking an IGN on the
+    // War Points page). Non-admins don't see who made an entry: actor ids and emails stay staff-only.
     case 'war_get_history': {
       const actor = await requireWar(supabase, data, 'member');
       const charId = str(data.charId);
       if (!charId) return { error: 'charId required' };
-      if (!(await isAdmin(supabase, actor)) && !(await ownsCharacter(supabase, actor, charId))) return { error: 'Not authorized' };
       const limit = Math.min(Math.max(Number.isFinite(Number(data.limit)) ? Number(data.limit) : 50, 1), 200);
-      return await warRpc('war_get_history', { p_char_id: charId, p_limit: limit });
+      const rows = await warRpc('war_get_history', { p_char_id: charId, p_limit: limit });
+      if (await isAdmin(supabase, actor)) return rows;
+      return (Array.isArray(rows) ? rows : []).map((r: any) => ({ ...r, actor: /^bot/i.test(String(r.actor || '')) ? 'bot' : 'staff' }));
     }
 
     // ── moderator (admin) ──────────────────────────────────────────

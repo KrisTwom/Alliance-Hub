@@ -5244,7 +5244,7 @@ function _warPageHtml(queues) {
         <tbody>${q.rows.map(r => `
           <tr style="${mine.has(r.char_id) ? 'background:var(--gold-glow)' : ''}">
             <td>${r.rank}</td>
-            <td><a href="#" style="color:var(--text-primary)" onclick="openCharProfile('${escHtml(r.char_id)}');return false">${escHtml(r.ign)}</a></td>
+            <td><a href="#" style="color:var(--text-primary)" onclick="warHistoryModal('${escHtml(r.char_id)}', false);return false">${escHtml(r.ign)}</a></td>
             <td style="text-align:right;color:var(--gold);font-weight:600">${Number(r.balance).toLocaleString()}</td>
             <td style="text-align:right;color:var(--text-secondary)">${Number(r.lifetime).toLocaleString()}</td>
             ${sup ? `<td><button class="btn btn-sm btn-secondary" title="Manage" onclick="warManageChar('${escHtml(r.char_id)}')">⚙</button></td>` : ''}
@@ -5460,14 +5460,17 @@ function _warLedgerTable(rows, withChar, canReverse) {
     }).join('')}</tbody></table></div>`;
 }
 
-async function warHistoryModal(charId) {
+async function warHistoryModal(charId, fromManage = true) {
   const id = escHtml(charId), f = _warFind(charId);
-  showModal(`<div class="modal-title">📒 ${escHtml(f ? f.row.ign : 'History')}</div><div id="wh-body">${Skeleton.spinner()}</div>`);
+  const end = fromManage ? _warBackBtn(id) : `<button class="btn btn-secondary" onclick="closeModal()">Close</button>`;
+  showModal(`<div class="modal-title">📒 ${escHtml(f ? f.row.ign : 'History')}</div>
+    ${f ? `<div style="font-size:.85rem;color:var(--text-secondary);margin-bottom:.75rem">${escHtml(f.queue.label)} · rank #${f.row.rank} · ${Number(f.row.balance).toLocaleString()} current · ${Number(f.row.lifetime).toLocaleString()} lifetime</div>` : ''}
+    <div id="wh-body">${Skeleton.spinner()}</div>`);
   const rows = await _warCall('war_get_history', { charId, limit: 100 });
   const body = document.getElementById('wh-body');
   if (!body) return;
   body.innerHTML = (rows && rows.length ? _warLedgerTable(rows, false, false) : `<div class="empty-state" style="padding:1rem">No entries yet.</div>`)
-    + `<div class="modal-actions">${_warBackBtn(id)}</div>`;
+    + `<div class="modal-actions">${end}</div>`;
 }
 
 // ── Recent activity + reversals (moderators) ─────────────────
