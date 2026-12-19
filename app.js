@@ -248,6 +248,7 @@ const Cache = {
     get_events:           60 * 1000,          // small windowed reads; creator's own writes bust it instantly
     get_schedule:         60 * 1000,
     get_active_summons:   30 * 1000,        // open summon windows are 1h; creating/editing an event busts it
+    war_kos_get:          5  * 60 * 1000,   // KOS list; saving it busts this key
     war_get_queues:       60 * 1000,        // war data lives in a separate project
     war_get_summaries:    60 * 1000,
     DEFAULT:              3  * 60 * 1000,
@@ -1771,6 +1772,7 @@ function _roleInfo(user) {
   if (user.isSuperAdmin)   return { label: 'Super Admin',   cls: 'super-admin' };
   if (user.isDropsHandler) return { label: 'Drops Handler', cls: 'drops-handler' };
   if (user.isAdmin)        return { label: 'Admin',         cls: 'admin' };
+  if (user.isPkOfficer)    return { label: 'PK Officer',    cls: 'pk-officer' };
   if (user.isRestricted)   return { label: 'Restricted',    cls: 'restricted' };
   return { label: 'Member', cls: '' };
 }
@@ -1779,6 +1781,7 @@ const ROLE_LABELS = {
   super_admin:   'Super Admin',
   drops_handler: 'Drops Handler',
   admin:         'Admin',
+  pk_officer:    'PK Officer',
   restricted:    'Restricted',
 };
 
@@ -3678,38 +3681,24 @@ function submitRunConfirm(idx) {
 }
 
 // ============================================================
-//  KOS LIST  (viewable by everyone, editable by admin-or-above)
+//  KOS LIST  (merged with the war-point enemy list)
+//  Everyone can read it. PK Officers and admin-or-above can edit it.
+//  One table per guild; every row is one enemy account with its own war
+//  points (a sub account is just another row). Editing works on a draft that
+//  is saved in one go, which posts a single announcement.
 // ============================================================
-function renderKos() {
-  const el = document.getElementById('view-kos');
-  el.innerHTML = `<div class="section-title">☠️ KOS List</div>${Skeleton.cards('', 2)}`;
+// Class text <-> weapon image. The database stores the text key; the table only
+// shows the image. `order` is the sort order (Warrior, Ranger, Magician, Breaker).
+const KOS_CLASSES = {
+  warrior:  { label: 'Warrior',  order: 0, img: '/icons/classes/warrior.png'  },
+  ranger:   { label: 'Ranger',   order: 1, img: '/icons/classes/ranger.png'   },
+  magician: { label: 'Magician', order: 2, img: '/icons/classes/magician.png' },
+  breaker:  { label: 'Breaker',  order: 3, img: '/icons/classes/breaker.png'  },
+};
 
-  API.read('get_kos').then(kos => {
-    if (!kos || kos.error) {
-      el.innerHTML = `<div class="section-title">☠️ KOS List</div>
-        <div class="card"><div class="empty-state">
-          <span class="empty-state-icon">⚠️</span>
-          Could not load the KOS list${kos?.error ? `: ${escHtml(typeof kos.error === 'string' ? kos.error : JSON.stringify(kos.error))}` : ''}.
-          <br><span style="font-size:.8rem;color:var(--text-muted)">If this is a fresh deploy, make sure the kos_data migration has been run.</span>
-        </div></div>`;
-      return;
-    }
-    window._kosData = {
-      guilds: kos.guilds || [], individuals: kos.individuals || [],
-      offGuilds: kos.offGuilds || [], offIndividuals: kos.offIndividuals || [],
-      updatedAt: kos.updatedAt || null, updatedByIgn: kos.updatedByIgn || null,
-    };
-    window._kosEditing = false;
-    _renderKosView();
-  }).catch(() => {
-    el.innerHTML = `<div class="section-title">☠️ KOS List</div><div class="card"><div class="empty-state"><span class="empty-state-icon">⚠️</span>Network error loading the KOS list.</div></div>`;
-  });
-}
-
-// KOS guild logo lookup. Icon files are expected at /icons/guilds/<file>.png.
-// Keyed by a normalized (lowercase, letters-only) form of the guild name so
-// "Revolution" and "Revo" both resolve to revo_symbol.png, etc. Add more
-// aliases here as new KOS guild icons come in.
+// Guild logo lookup. Icon files live at /icons/guilds/<file>. A guild can name its
+// own file (set in the guild editor); otherwise the guild name is matched here
+// (lowercase, letters only) so "Revolution" and "Revo" both resolve to revo_symbol.png.
 const KOS_GUILD_ICONS = {
   champions:  'champions_symbol.png',
   faithless:  'faithless_symbol.png',
@@ -3718,203 +3707,388 @@ const KOS_GUILD_ICONS = {
   revolution: 'revo_symbol.png',
   revo:       'revo_symbol.png',
 };
-function _kosGuildIconSrc(name) {
+function _kosGuildIconSrc(name, file) {
+  if (file) return `/icons/guilds/${file}`;
   const key = (name || '').toLowerCase().replace(/[^a-z]/g, '');
-  const file = KOS_GUILD_ICONS[key];
-  return file ? `/icons/guilds/${file}` : null;
+  const f = KOS_GUILD_ICONS[key];
+  return f ? `/icons/guilds/${f}` : null;
 }
 
-function _kosChip(name, onRemove, iconSrc) {
-  return `<span style="display:inline-flex;align-items:center;gap:.4rem;font-size:.85rem;background:var(--bg-raised);border:1px solid var(--border);padding:4px 10px;border-radius:99px;color:var(--text-secondary)">
-    ${iconSrc ? `<img src="${iconSrc}" alt="" style="width:16px;height:16px;border-radius:50%;object-fit:cover;flex-shrink:0" onerror="this.style.display='none'">` : ''}
-    ${escHtml(name)}${onRemove ? `<span onclick="${onRemove}" style="cursor:pointer;color:var(--danger);font-weight:700" title="Remove">✕</span>` : ''}
-  </span>`;
+let _kosBase = null;      // last model loaded from the server (the read-only view)
+let _kosDraft = null;     // working copy while editing
+let _kosMeta = null;      // { version, updatedAt, updatedByIgn }
+let _kosEditing = false;
+let _kosSort = { key: 'name', dir: 1 };
+let _kosSeq = 0;
+
+// Server shape -> view/draft model. `ref` is a stable handle inside the editor:
+// the real key/id for saved things, a temporary one for things added in this edit.
+function _kosModel(srv) {
+  return {
+    guilds: (srv.guilds || []).map(g => ({ ref: String(g.id), id: g.id, name: g.name, icon: g.icon || '' })),
+    rows: (srv.enemies || []).map(e => ({
+      ref: e.key, key: e.key, name: e.name, cls: e.cls || '', level: e.level ?? null, points: Number(e.points) || 0,
+      gref: e.guildId === null || e.guildId === undefined ? '' : String(e.guildId), mainRef: e.mainKey || '',
+    })),
+  };
+}
+const _kosCur = () => (_kosEditing ? _kosDraft : _kosBase);
+const _kosRow = ref => _kosCur().rows.find(r => r.ref === ref);
+const _kosGuild = gref => _kosCur().guilds.find(g => g.ref === gref);
+const _kosCanEdit = () => !!(App.user && (App.user.canEditKos || App.user.isAdmin));
+
+function renderKos() {
+  const el = document.getElementById('view-kos');
+  el.innerHTML = `<div class="section-title">☠️ KOS List</div>${Skeleton.cards('', 2)}`;
+  API.read('war_kos_get').then(kos => {
+    if (!kos || kos.error || !Array.isArray(kos.guilds)) {
+      el.innerHTML = `<div class="section-title">☠️ KOS List</div>
+        <div class="card"><div class="empty-state"><span class="empty-state-icon">⚠️</span>
+          Could not load the KOS list${kos && kos.error ? `: ${escHtml(typeof kos.error === 'string' ? kos.error : JSON.stringify(kos.error))}` : ''}.
+          <br><span style="font-size:.8rem;color:var(--text-muted)">If this is a fresh deploy, make sure the KOS migration SQL has been run in the war project.</span>
+        </div></div>`;
+      return;
+    }
+    _kosBase = _kosModel(kos);
+    _kosMeta = { version: kos.version, updatedAt: kos.updatedAt || null, updatedByIgn: kos.updatedByIgn || null };
+    _kosEditing = false; _kosDraft = null;
+    _renderKosView();
+  }).catch(() => {
+    el.innerHTML = `<div class="section-title">☠️ KOS List</div><div class="card"><div class="empty-state"><span class="empty-state-icon">⚠️</span>Network error loading the KOS list.</div></div>`;
+  });
 }
 
-function _kosIndividualCard(ind, idx, listKey, editing) {
-  const moveLabel = listKey === 'individuals' ? '→ Off-KOS' : '→ Back to KOS';
-  const moveFn    = listKey === 'individuals' ? `moveKosIndividual('individuals','offIndividuals',${idx})` : `moveKosIndividual('offIndividuals','individuals',${idx})`;
-  return `<div class="kos-individual-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap">
-      <strong style="color:var(--gold)">${escHtml(ind.name)}</strong>
-      ${editing ? `<div style="display:flex;gap:.4rem">
-        <button class="btn btn-sm btn-secondary" onclick="${moveFn}">${moveLabel}</button>
-        <button class="btn btn-sm btn-danger" onclick="removeKosIndividual('${listKey}',${idx})">✕ Remove</button>
-      </div>` : ''}
-    </div>
-    ${(ind.subAccounts && ind.subAccounts.length) || editing ? `
-    <div style="display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.5rem">
-      ${(ind.subAccounts||[]).map((s,si) => _kosChip(s, editing ? `removeKosSubAccount('${listKey}',${idx},${si})` : null)).join('')}
-      ${editing ? `<input type="text" class="form-input" placeholder="+ alt IGN" style="width:110px;padding:.25rem .5rem;font-size:.78rem" onkeydown="if(event.key==='Enter'){addKosSubAccount('${listKey}',${idx},this.value);this.value='';}">` : ''}
-    </div>` : ''}
-  </div>`;
+function _kosClassImg(cls, size) {
+  const c = KOS_CLASSES[cls];
+  if (!c) return `<span class="kos-class-none" title="Class not set">—</span>`;
+  // If the image file is missing, fall back to the class's first letter so the table still reads.
+  return `<img class="kos-class-img" src="${c.img}" alt="${c.label}" title="${c.label}" style="width:${size || 26}px;height:${size || 26}px"
+    onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'kos-class-fallback',title:'${c.label}',textContent:'${c.label[0]}'}))">`;
+}
+function _kosGuildIconHtml(g, size) {
+  const src = g ? _kosGuildIconSrc(g.name, g.icon) : null;
+  const s = size || 20;
+  return src ? `<img src="${src}" alt="" class="kos-guild-icon" style="width:${s}px;height:${s}px" onerror="this.style.display='none'">` : '';
 }
 
-function _kosSection(title, guilds, individuals, listKeyGuilds, listKeyIndividuals, editing, glowClass) {
-  return `
-    <div class="section-title" style="font-size:.95rem;margin-top:1.2rem">${title}</div>
-    <div class="kos-glow-wrap ${glowClass}">
-      <div class="card" style="margin-bottom:0">
-        <div class="form-label" style="margin-bottom:.5rem">Guilds</div>
-        <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center">
-          ${guilds.length ? guilds.map((g,i) => _kosChip(g, editing ? `removeKosGuild('${listKeyGuilds}',${i})` : null, _kosGuildIconSrc(g))).join('') : `<span style="color:var(--text-muted);font-size:.85rem">None</span>`}
-          ${editing ? `<input type="text" class="form-input" placeholder="+ Add guild" style="width:140px;padding:.3rem .6rem;font-size:.82rem" onkeydown="if(event.key==='Enter'){addKosGuild('${listKeyGuilds}',this.value);this.value='';}">` : ''}
-        </div>
-      </div>
-    </div>
-    <div class="kos-glow-wrap ${glowClass}">
-      <details class="kos-individuals-details"${editing ? ' open' : ''}>
-        <summary class="kos-individuals-summary">
-          <span class="form-label" style="margin:0">Individuals (${individuals.length})</span>
-          <span class="kos-individuals-caret">▸</span>
-        </summary>
-        <div class="kos-individuals-body">
-          ${individuals.length ? individuals.map((ind,i) => _kosIndividualCard(ind, i, listKeyIndividuals, editing)).join('') : `<div class="card"><span style="color:var(--text-muted);font-size:.85rem">None</span></div>`}
-          ${editing ? `
-          <div style="display:flex;gap:.5rem;margin-top:.4rem">
-            <input type="text" class="form-input" id="new-${listKeyIndividuals}-name" placeholder="+ Add individual (IGN)…" style="flex:1">
-            <button class="btn btn-secondary" onclick="addKosIndividual('${listKeyIndividuals}')">+ Add</button>
-          </div>` : ''}
-        </div>
-      </details>
-    </div>`;
+function _kosSortedRows(rows) {
+  const { key, dir } = _kosSort;
+  const val = r => key === 'name' ? r.name.toLowerCase()
+    : key === 'level' ? r.level
+    : key === 'points' ? r.points
+    : (KOS_CLASSES[r.cls] ? KOS_CLASSES[r.cls].order : null);
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  return rows.slice().sort((a, b) => {
+    const x = val(a), y = val(b);
+    if (x == null && y == null) return byName(a, b);
+    if (x == null) return 1;            // blanks always sink to the bottom
+    if (y == null) return -1;
+    const c = typeof x === 'string' ? x.localeCompare(y) : x - y;
+    return c ? c * dir : byName(a, b);
+  });
+}
+function kosSortBy(key) {
+  _kosSort = { key, dir: _kosSort.key === key ? -_kosSort.dir : (key === 'points' || key === 'level' ? -1 : 1) };
+  _renderKosView();
+}
+
+function _kosTableHtml(rows, guild, editing) {
+  const arrow = k => _kosSort.key === k ? `<span class="kos-sort-arrow">${_kosSort.dir === 1 ? '▲' : '▼'}</span>` : '';
+  const th = (k, label, cls) => `<th class="kos-sortable ${cls || ''}" onclick="kosSortBy('${k}')">${label}${arrow(k)}</th>`;
+  if (!rows.length) return `<div class="kos-empty">No enemies in this guild yet.</div>`;
+  const cur = _kosCur();
+  const guildCell = `<div class="kos-guild-cell">${_kosGuildIconHtml(guild, 22)}<span>${escHtml(guild ? guild.name : 'Unassigned')}</span></div>`;
+  return `<div class="table-scroll kos-scroll"><table class="data-table kos-table">
+    <thead><tr>
+      <th class="kos-c-guild">Guild</th>
+      ${th('name', 'Name', 'kos-c-name')}${th('class', 'Class', 'kos-c-class')}${th('level', 'Lvl', 'kos-c-lvl')}
+      <th class="kos-c-info">Info</th>${th('points', 'Pts', 'kos-c-pts')}${editing ? '<th class="kos-c-edit"></th>' : ''}
+    </tr></thead>
+    <tbody>${_kosSortedRows(rows).map(r => {
+      const main = r.mainRef ? cur.rows.find(x => x.ref === r.mainRef) : null;
+      return `<tr>
+        <td class="kos-c-guild">${guildCell}</td>
+        <td class="kos-c-name"><div class="kos-name">${escHtml(r.name)}</div>${main ? `<div class="kos-sub-tag">sub of ${escHtml(main.name)}</div>` : ''}</td>
+        <td class="kos-c-class">${_kosClassImg(r.cls)}</td>
+        <td class="kos-c-lvl">${r.level ?? '—'}</td>
+        <td class="kos-c-info"><button class="kos-info-btn" title="Profile" onclick="kosInfoModal('${escHtml(r.ref)}')">i</button></td>
+        <td class="kos-c-pts">${r.points}</td>
+        ${editing ? `<td class="kos-c-edit"><button class="btn btn-sm btn-secondary" title="Edit" onclick="kosRowModal('${escHtml(r.ref)}')">✏️</button>
+          <button class="btn btn-sm btn-danger" title="Remove" onclick="kosRemoveRow('${escHtml(r.ref)}')">🗑</button></td>` : ''}
+      </tr>`;
+    }).join('')}</tbody></table></div>`;
 }
 
 function _renderKosView() {
   const el = document.getElementById('view-kos');
-  const kos = window._kosData;
-  const editing = !!window._kosEditing;
-  const data = editing ? window._kosDraft : kos;
+  const m = _kosCur();
+  const editing = _kosEditing;
+  const canEdit = _kosCanEdit();
+  const groups = m.guilds.map(g => ({ guild: g, gref: g.ref, rows: m.rows.filter(r => r.gref === g.ref) }));
+  const loose = m.rows.filter(r => !r.gref || !m.guilds.some(g => g.ref === r.gref));
+  if (loose.length) groups.push({ guild: null, gref: '', rows: loose });
 
   el.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.6rem;margin-bottom:.4rem">
       <div class="section-title" style="margin-bottom:0">☠️ KOS List</div>
-      ${App.user.isAdmin ? (editing
-        ? `<div style="display:flex;gap:.5rem">
-             <button class="btn btn-secondary" onclick="cancelKosEdit()">Cancel</button>
-             <button class="btn btn-primary" onclick="openKosConfirm()">💾 Save Changes</button>
+      ${canEdit ? (editing
+        ? `<div style="display:flex;gap:.5rem;flex-wrap:wrap">
+             <button class="btn btn-secondary" onclick="kosCancelEdit()">Cancel</button>
+             <button class="btn btn-primary" onclick="kosConfirmSave()">💾 Save Changes</button>
            </div>`
-        : `<button class="btn btn-secondary" onclick="toggleKosEdit()">✏️ Edit</button>`) : ''}
+        : `<button class="btn btn-secondary" onclick="kosStartEdit()">✏️ Edit</button>`) : ''}
     </div>
-    <p style="color:var(--text-secondary);font-size:.85rem;margin:.4rem 0 0">Guilds and individuals we keep Kill on Sight. Sub-accounts are listed under the main IGN.</p>
-    ${kos.updatedAt ? `<p style="color:var(--text-muted);font-size:.75rem;margin-top:.2rem">Last updated ${fmtDate(kos.updatedAt)} ${fmtTime(kos.updatedAt)}${kos.updatedByIgn ? ` by ${escHtml(kos.updatedByIgn)}` : ''}</p>` : ''}
-
-    ${_kosSection('⚔️ KOS', data.guilds, data.individuals, 'guilds', 'individuals', editing, 'kos-glow-red')}
-    ${_kosSection('✅ Off-KOS', data.offGuilds, data.offIndividuals, 'offGuilds', 'offIndividuals', editing, 'kos-glow-green')}
-  `;
+    ${_kosMeta && _kosMeta.updatedAt ? `<p style="color:var(--text-muted);font-size:.75rem;margin:.2rem 0 .8rem">Last updated ${fmtDate(_kosMeta.updatedAt)} ${fmtTime(_kosMeta.updatedAt)}${_kosMeta.updatedByIgn ? ` by ${escHtml(_kosMeta.updatedByIgn)}` : ''}</p>` : ''}
+    ${editing ? `<div class="kos-edit-bar">
+        <button class="btn btn-sm btn-secondary" onclick="kosGuildModal(null)">➕ Add guild</button>
+        <button class="btn btn-sm btn-secondary" onclick="kosRowModal(null,'')">➕ Add enemy</button>
+        <button class="btn btn-sm btn-secondary" onclick="kosBulkModal()">📋 Bulk import</button>
+        ${App.user.isSuperAdmin ? `<button class="btn btn-sm btn-secondary" onclick="kosImportLegacy()" title="One-time copy of the old KOS list">📥 Import old KOS list</button>` : ''}
+        <span style="font-size:.75rem;color:var(--text-muted)">Changes are only saved when you press Save Changes.</span>
+      </div>` : ''}
+    ${groups.length ? groups.map((gr, gi) => `
+      <div class="kos-group">
+        <div class="kos-group-head">
+          <div class="kos-group-title">${_kosGuildIconHtml(gr.guild, 26)}<span>${escHtml(gr.guild ? gr.guild.name : 'Unassigned')}</span></div>
+          <div style="display:flex;align-items:center;gap:.4rem">
+            ${editing && gr.guild ? `
+              <button class="btn btn-sm btn-secondary" title="Move up" ${gi === 0 ? 'disabled' : ''} onclick="kosMoveGuild('${escHtml(gr.gref)}',-1)">↑</button>
+              <button class="btn btn-sm btn-secondary" title="Move down" onclick="kosMoveGuild('${escHtml(gr.gref)}',1)">↓</button>
+              <button class="btn btn-sm btn-secondary" title="Rename / icon" onclick="kosGuildModal('${escHtml(gr.gref)}')">✏️</button>
+              <button class="btn btn-sm btn-danger" title="Delete guild" onclick="kosRemoveGuild('${escHtml(gr.gref)}')">🗑</button>` : ''}
+            ${editing ? `<button class="btn btn-sm btn-secondary" title="Add an enemy to this guild" onclick="kosRowModal(null,'${escHtml(gr.gref)}')">➕</button>` : ''}
+            <span class="kos-count">${gr.rows.length}</span>
+          </div>
+        </div>
+        ${_kosTableHtml(gr.rows, gr.guild, editing)}
+      </div>`).join('')
+      : `<div class="card"><div class="empty-state"><span class="empty-state-icon">☠️</span>The KOS list is empty.${canEdit ? ' Press Edit to add a guild.' : ''}</div></div>`}`;
 }
 
-function toggleKosEdit() {
-  window._kosDraft = JSON.parse(JSON.stringify(window._kosData));
-  window._kosEditing = true;
-  _renderKosView();
-}
-function cancelKosEdit() {
-  window._kosEditing = false;
-  window._kosDraft = null;
-  _renderKosView();
-}
-function addKosGuild(key, name) {
-  name = (name||'').trim();
-  if (!name) return;
-  if (window._kosDraft[key].some(g => g.toLowerCase() === name.toLowerCase())) { toast('Already on the list.', 'error'); return; }
-  window._kosDraft[key].push(name);
-  _renderKosView();
-}
-function removeKosGuild(key, idx) {
-  window._kosDraft[key].splice(idx, 1);
-  _renderKosView();
-}
-function addKosIndividual(key) {
-  const input = document.getElementById(`new-${key}-name`);
-  const name = (input?.value || '').trim();
-  if (!name) return;
-  if (window._kosDraft[key].some(i => i.name.toLowerCase() === name.toLowerCase())) { toast('Already on the list.', 'error'); return; }
-  window._kosDraft[key].push({ name, subAccounts: [] });
-  _renderKosView();
-}
-function removeKosIndividual(key, idx) {
-  window._kosDraft[key].splice(idx, 1);
-  _renderKosView();
-}
-function addKosSubAccount(key, idx, name) {
-  name = (name||'').trim();
-  if (!name) return;
-  const ind = window._kosDraft[key][idx];
-  if (ind.subAccounts.some(s => s.toLowerCase() === name.toLowerCase())) { toast('Already listed.', 'error'); return; }
-  ind.subAccounts.push(name);
-  _renderKosView();
-}
-function removeKosSubAccount(key, idx, subIdx) {
-  window._kosDraft[key][idx].subAccounts.splice(subIdx, 1);
-  _renderKosView();
-}
-function moveKosIndividual(fromKey, toKey, idx) {
-  const [ind] = window._kosDraft[fromKey].splice(idx, 1);
-  window._kosDraft[toKey].push(ind);
-  _renderKosView();
-}
-
-// Client-side mirror of the backend's diff so the confirmation modal can
-// preview exactly what announcement will be posted before committing.
-function _kosDiffLines(before, after) {
-  const lines = [];
-  const diffNames = (label, b, a) => {
-    const bs = new Set(b), as = new Set(a);
-    a.filter(n => !bs.has(n)).forEach(n => lines.push(`+ Added ${label}: ${n}`));
-    b.filter(n => !as.has(n)).forEach(n => lines.push(`− Removed ${label}: ${n}`));
-  };
-  const diffIndividuals = (label, b, a) => {
-    const bMap = new Map(b.map(i => [i.name, i]));
-    const aMap = new Map(a.map(i => [i.name, i]));
-    a.forEach(ai => {
-      const bi = bMap.get(ai.name);
-      if (!bi) { lines.push(`+ Added ${label}: ${ai.name}${ai.subAccounts.length ? ` (alts: ${ai.subAccounts.join(', ')})` : ''}`); return; }
-      const bs = new Set(bi.subAccounts), as = new Set(ai.subAccounts);
-      const addedSubs = ai.subAccounts.filter(s => !bs.has(s));
-      const removedSubs = bi.subAccounts.filter(s => !as.has(s));
-      if (addedSubs.length) lines.push(`+ Added alt(s) to ${ai.name} (${label}): ${addedSubs.join(', ')}`);
-      if (removedSubs.length) lines.push(`− Removed alt(s) from ${ai.name} (${label}): ${removedSubs.join(', ')}`);
-    });
-    b.forEach(bi => { if (!aMap.has(bi.name)) lines.push(`− Removed ${label}: ${bi.name}`); });
-  };
-  diffNames('KOS guild', before.guilds, after.guilds);
-  diffIndividuals('KOS individual', before.individuals, after.individuals);
-  diffNames('Off-KOS guild', before.offGuilds, after.offGuilds);
-  diffIndividuals('Off-KOS individual', before.offIndividuals, after.offIndividuals);
-  return lines;
-}
-
-function openKosConfirm() {
-  const lines = _kosDiffLines(window._kosData, window._kosDraft);
-  if (!lines.length) { toast('No changes to save.', 'error'); return; }
+// ── Info popup ──────────────────────────────────────────────
+function kosInfoModal(ref) {
+  const m = _kosCur();
+  const r = _kosRow(ref);
+  if (!r) return;
+  const g = m.guilds.find(x => x.ref === r.gref) || null;
+  const main = r.mainRef ? m.rows.find(x => x.ref === r.mainRef) : null;
+  const subs = m.rows.filter(x => x.mainRef === r.ref);
+  const line = x => `<div class="kos-info-line"><span>${_kosClassImg(x.cls, 20)}</span><strong>${escHtml(x.name)}</strong>
+    <span style="color:var(--text-muted)">${x.level ? 'Lv ' + x.level : ''}</span><span style="margin-left:auto;color:var(--gold);font-weight:600">${x.points} pts</span></div>`;
   showModal(`
-    <div class="modal-title">Confirm KOS List Changes</div>
-    <p style="color:var(--text-secondary);font-size:.85rem;margin-bottom:.75rem">This will post an announcement notifying the alliance of these changes:</p>
-    <div style="background:var(--bg-raised);border:1px solid var(--border);border-radius:var(--radius);padding:.75rem 1rem;font-size:.85rem;line-height:1.7;max-height:260px;overflow-y:auto">
-      ${lines.map(l => `<div>${escHtml(l)}</div>`).join('')}
+    <div class="modal-title" style="display:flex;align-items:center;gap:.5rem">${_kosGuildIconHtml(g, 26)}<span>${escHtml(r.name)}</span></div>
+    <div class="kos-info-grid">
+      <div><div class="kos-info-k">Guild</div><div>${escHtml(g ? g.name : 'Unassigned')}</div></div>
+      <div><div class="kos-info-k">Class</div><div style="display:flex;align-items:center;gap:.4rem">${_kosClassImg(r.cls, 22)} ${KOS_CLASSES[r.cls] ? KOS_CLASSES[r.cls].label : '—'}</div></div>
+      <div><div class="kos-info-k">Level</div><div>${r.level ?? '—'}</div></div>
+      <div><div class="kos-info-k">War points</div><div style="color:var(--gold);font-weight:700">${r.points}</div></div>
     </div>
+    ${_wq(main ? 'Main account' : 'Sub accounts')}
+    ${main ? line(main) : (subs.length ? subs.map(line).join('') : `<div style="color:var(--text-muted);font-size:.85rem">No sub accounts listed.</div>`)}
+    ${_wq('More')}
+    <div class="kos-coming-soon">Coming soon</div>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">Close</button></div>`);
+}
+
+// ── Editing ─────────────────────────────────────────────────
+function kosStartEdit() {
+  _kosDraft = JSON.parse(JSON.stringify(_kosBase));
+  _kosEditing = true;
+  _renderKosView();
+}
+function kosCancelEdit() {
+  if (_kosChangeSummary().total && !confirm('Discard your unsaved KOS changes?')) return;
+  _kosEditing = false; _kosDraft = null;
+  _renderKosView();
+}
+function kosMoveGuild(gref, delta) {
+  const a = _kosDraft.guilds, i = a.findIndex(g => g.ref === gref), j = i + delta;
+  if (i < 0 || j < 0 || j >= a.length) return;
+  [a[i], a[j]] = [a[j], a[i]];
+  _renderKosView();
+}
+function kosRemoveGuild(gref) {
+  const g = _kosGuild(gref);
+  const n = _kosDraft.rows.filter(r => r.gref === gref).length;
+  if (!g) return;
+  if (!confirm(n ? `Delete the guild "${g.name}"? Its ${n} enemies will move to "Unassigned".` : `Delete the guild "${g.name}"?`)) return;
+  _kosDraft.guilds = _kosDraft.guilds.filter(x => x.ref !== gref);
+  _kosDraft.rows.forEach(r => { if (r.gref === gref) r.gref = ''; });
+  _renderKosView();
+}
+function kosRemoveRow(ref) {
+  const r = _kosRow(ref);
+  if (!r) return;
+  const subs = _kosDraft.rows.filter(x => x.mainRef === ref);
+  if (!confirm(subs.length ? `Remove ${r.name}? Its ${subs.length} sub account(s) stay on the list as regular rows.` : `Remove ${r.name} from the KOS list?`)) return;
+  _kosDraft.rows = _kosDraft.rows.filter(x => x.ref !== ref);
+  _kosDraft.rows.forEach(x => { if (x.mainRef === ref) x.mainRef = ''; });
+  _renderKosView();
+}
+
+function kosGuildModal(gref) {
+  const g = gref ? _kosGuild(gref) : null;
+  showModal(`
+    <div class="modal-title">${g ? 'Edit' : 'Add'} guild</div>
+    <div class="form-group"><label class="form-label">Guild name</label><input class="form-input" id="kg-name" maxlength="30" value="${escHtml(g ? g.name : '')}"></div>
+    <div class="form-group"><label class="form-label">Icon file (optional, in /icons/guilds/)</label>
+      <input class="form-input" id="kg-icon" maxlength="44" placeholder="e.g. puff_symbol.png" value="${escHtml(g ? g.icon : '')}"></div>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="kosGuildSave('${g ? escHtml(g.ref) : ''}')">Save</button></div>`);
+}
+function kosGuildSave(gref) {
+  const name = document.getElementById('kg-name').value.trim();
+  const icon = document.getElementById('kg-icon').value.trim();
+  if (!name) { toast('Enter a guild name.', 'error'); return; }
+  if (icon && !/^[A-Za-z0-9_\-]{1,40}\.(png|webp|jpg|jpeg)$/.test(icon)) { toast('Icon must be a file name like puff_symbol.png', 'error'); return; }
+  if (_kosDraft.guilds.some(g => g.ref !== gref && g.name.toLowerCase() === name.toLowerCase())) { toast('That guild already exists.', 'error'); return; }
+  if (gref) { const g = _kosGuild(gref); g.name = name; g.icon = icon; }
+  else _kosDraft.guilds.push({ ref: 'g:' + (++_kosSeq), id: null, name, icon });
+  closeModal(); _renderKosView();
+}
+
+function kosRowModal(ref, presetGref) {
+  const r = ref ? _kosRow(ref) : null;
+  const d = _kosDraft;
+  const hasSubs = r ? d.rows.some(x => x.mainRef === r.ref) : false;
+  const gsel = r ? r.gref : (presetGref || '');
+  showModal(`
+    <div class="modal-title">${r ? 'Edit' : 'Add'} enemy</div>
+    <div class="form-group"><label class="form-label">Name (in-game IGN)</label><input class="form-input" id="kr-name" maxlength="30" value="${escHtml(r ? r.name : '')}"></div>
+    <div class="form-group"><label class="form-label">Guild</label>
+      <select class="form-select" id="kr-guild"><option value="">Unassigned</option>
+        ${d.guilds.map(g => `<option value="${escHtml(g.ref)}" ${g.ref === gsel ? 'selected' : ''}>${escHtml(g.name)}</option>`).join('')}</select></div>
+    <div style="display:flex;gap:.6rem;flex-wrap:wrap">
+      <div class="form-group" style="flex:1;min-width:130px"><label class="form-label">Class</label>
+        <select class="form-select" id="kr-class"><option value="">—</option>
+          ${Object.entries(KOS_CLASSES).map(([k, c]) => `<option value="${k}" ${r && r.cls === k ? 'selected' : ''}>${c.label}</option>`).join('')}</select></div>
+      <div class="form-group" style="flex:1;min-width:90px"><label class="form-label">Level</label><input class="form-input" id="kr-level" type="number" min="1" max="999" step="1" value="${r && r.level != null ? r.level : ''}"></div>
+      <div class="form-group" style="flex:1;min-width:110px"><label class="form-label">War points</label><input class="form-input" id="kr-pts" type="number" min="0" max="1000" step="1" value="${r ? r.points : ''}"></div>
+    </div>
+    <div style="font-size:.74rem;color:var(--text-muted);margin:-.3rem 0 .6rem">0 war points means "not valued yet": the Discord bot won't offer this enemy until it has points.</div>
+    <div class="form-group"><label class="form-label">Main account (only if this is a sub account)</label>
+      <select class="form-select" id="kr-main" ${hasSubs ? 'disabled' : ''}><option value="">— none, this is a main account —</option>
+        ${d.rows.filter(x => !x.mainRef && (!r || x.ref !== r.ref)).sort((a, b) => a.name.localeCompare(b.name)).map(x => `<option value="${escHtml(x.ref)}" ${r && r.mainRef === x.ref ? 'selected' : ''}>${escHtml(x.name)}</option>`).join('')}</select>
+      ${hasSubs ? `<div style="font-size:.74rem;color:var(--text-muted);margin-top:.25rem">This account has sub accounts, so it can't be a sub itself.</div>` : ''}</div>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="kosRowSave('${r ? escHtml(r.ref) : ''}')">Save</button></div>`);
+}
+function kosRowSave(ref) {
+  const v = id => document.getElementById(id).value.trim();
+  const name = v('kr-name');
+  if (!name) { toast('Enter a name.', 'error'); return; }
+  if (_kosDraft.rows.some(x => x.ref !== ref && x.name.toLowerCase() === name.toLowerCase())) { toast(`"${name}" is already on the list. Every account needs a unique name.`, 'error'); return; }
+  const lvl = v('kr-level'), pts = v('kr-pts');
+  if (lvl !== '' && !(/^\d+$/.test(lvl) && +lvl >= 1 && +lvl <= 999)) { toast('Level must be a whole number from 1 to 999.', 'error'); return; }
+  if (pts !== '' && !(/^\d+$/.test(pts) && +pts <= 1000)) { toast('War points must be a whole number from 0 to 1000.', 'error'); return; }
+  const data = { name, gref: v('kr-guild'), cls: v('kr-class'), level: lvl === '' ? null : +lvl, points: pts === '' ? 0 : +pts, mainRef: document.getElementById('kr-main').disabled ? '' : v('kr-main') };
+  if (ref) Object.assign(_kosRow(ref), data);
+  else _kosDraft.rows.push({ ref: 'r:' + (++_kosSeq), key: null, ...data });
+  closeModal(); _renderKosView();
+}
+
+// ── Bulk import (paste rows, still needs Save Changes) ──────
+function kosBulkModal() {
+  showModal(`
+    <div class="modal-title">Bulk import</div>
+    <div style="font-size:.82rem;color:var(--text-secondary);margin-bottom:.5rem">One enemy per line: <code>name, guild, class, level, war points</code>. Tabs work too, so you can paste straight from a spreadsheet.
+      Names already on the list are updated. Unknown guilds are created. Class is Warrior, Ranger, Magician or Breaker. Leave a column blank to leave it empty.</div>
+    <textarea class="form-textarea" id="kb-text" style="min-height:160px" placeholder="Aim, Puff, Ranger, 53, 5&#10;Angela, Puff, Magician, 52, 4"></textarea>
+    <div id="kb-err" style="color:var(--danger);font-size:.8rem;margin-top:.4rem;white-space:pre-line"></div>
+    <div class="modal-actions"><button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="kosBulkApply()">Add to draft</button></div>`);
+}
+function kosBulkApply() {
+  const lines = document.getElementById('kb-text').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const errs = [], ops = [];
+  lines.forEach((line, i) => {
+    const cells = (line.includes('\t') ? line.split('\t') : line.split(',')).map(c => c.trim());
+    if (i === 0 && /^name$/i.test(cells[0])) return;
+    const [name, guild = '', cls = '', level = '', points = ''] = cells;
+    const n = i + 1;
+    if (!name || name.length > 30) { errs.push(`Line ${n}: name must be 1-30 characters.`); return; }
+    const ck = cls ? Object.keys(KOS_CLASSES).find(k => k === cls.toLowerCase() || KOS_CLASSES[k].label.toLowerCase() === cls.toLowerCase()) : '';
+    if (cls && !ck) { errs.push(`Line ${n} (${name}): unknown class "${cls}".`); return; }
+    if (level && !(/^\d+$/.test(level) && +level >= 1 && +level <= 999)) { errs.push(`Line ${n} (${name}): level must be 1-999.`); return; }
+    if (points && !(/^\d+$/.test(points) && +points <= 1000)) { errs.push(`Line ${n} (${name}): war points must be 0-1000.`); return; }
+    ops.push({ name, guild: /^unassigned$/i.test(guild) ? '' : guild, cls: ck, level: level ? +level : null, points: points ? +points : 0 });
+  });
+  if (errs.length) { document.getElementById('kb-err').textContent = errs.slice(0, 12).join('\n') + (errs.length > 12 ? `\n…and ${errs.length - 12} more` : ''); return; }
+  if (!ops.length) { document.getElementById('kb-err').textContent = 'Nothing to import.'; return; }
+  let added = 0, updated = 0;
+  ops.forEach(o => {
+    let gref = '';
+    if (o.guild) {
+      let g = _kosDraft.guilds.find(x => x.name.toLowerCase() === o.guild.toLowerCase());
+      if (!g) { g = { ref: 'g:' + (++_kosSeq), id: null, name: o.guild.slice(0, 30), icon: '' }; _kosDraft.guilds.push(g); }
+      gref = g.ref;
+    }
+    const ex = _kosDraft.rows.find(x => x.name.toLowerCase() === o.name.toLowerCase());
+    if (ex) { Object.assign(ex, { gref, cls: o.cls, level: o.level, points: o.points }); updated++; }
+    else { _kosDraft.rows.push({ ref: 'r:' + (++_kosSeq), key: null, name: o.name, gref, cls: o.cls, level: o.level, points: o.points, mainRef: '' }); added++; }
+  });
+  closeModal(); _renderKosView();
+  toast(`Draft updated: ${added} added, ${updated} updated. Press Save Changes to apply.`, 'success');
+}
+
+// ── One-time import of the old KOS list (super admin) ───────
+async function kosImportLegacy() {
+  if (!confirm('Copy the old KOS list into the new one? Individuals and their sub accounts become separate rows under "Unassigned" with 0 war points. Safe to run twice. Off-KOS entries are not copied.')) return;
+  const res = await _warCall('war_kos_migrate_legacy');
+  if (!res) return;
+  Cache.bust('war_kos_get');
+  toast(`Imported ${res.rowsAdded} rows and ${res.guildsAdded} guilds (${res.skipped} already existed).`, 'success');
+  renderKos();
+}
+
+// ── Save ────────────────────────────────────────────────────
+function _kosChangeSummary() {
+  if (!_kosEditing || !_kosDraft) return { added: 0, changed: 0, removed: 0, guilds: 0, total: 0 };
+  const b = _kosBase, d = _kosDraft;
+  const bk = new Map(b.rows.map(r => [r.key, r]));
+  let added = 0, changed = 0;
+  d.rows.forEach(r => {
+    const o = r.key ? bk.get(r.key) : null;
+    if (!o) { added++; return; }
+    if (['name', 'cls', 'level', 'points', 'gref', 'mainRef'].some(k => (o[k] ?? '') !== (r[k] ?? ''))) changed++;
+  });
+  const keep = new Set(d.rows.map(r => r.key).filter(Boolean));
+  const removed = b.rows.filter(r => !keep.has(r.key)).length;
+  const bg = b.guilds.map(g => `${g.id}|${g.name}|${g.icon}`).join(';'), dg = d.guilds.map(g => `${g.id}|${g.name}|${g.icon}`).join(';');
+  const guilds = bg === dg ? 0 : 1;
+  return { added, changed, removed, guilds, total: added + changed + removed + guilds };
+}
+function kosConfirmSave() {
+  const s = _kosChangeSummary();
+  if (!s.total) { toast('No changes to save.', 'error'); return; }
+  showModal(`
+    <div class="modal-title">Save KOS list changes?</div>
+    <div style="font-size:.9rem;line-height:1.7">
+      ${s.added ? `➕ ${s.added} enemy row(s) added<br>` : ''}${s.changed ? `✏️ ${s.changed} row(s) changed<br>` : ''}${s.removed ? `🗑 ${s.removed} row(s) removed<br>` : ''}${s.guilds ? `🏰 Guild list changed<br>` : ''}
+    </div>
+    <p style="color:var(--text-muted);font-size:.8rem;margin-top:.6rem">An announcement listing exactly what changed will be posted.</p>
     <div class="modal-actions">
-      <button class="btn btn-secondary" onclick="_renderKosView()">Back</button>
-      <button class="btn btn-primary" id="kos-save-btn" onclick="submitKosSave()">✓ Confirm & Post Announcement</button>
+      <button class="btn btn-secondary" onclick="closeModal()">Back</button>
+      <button class="btn btn-primary" id="kos-save-btn" onclick="kosSubmitSave()">✓ Save & Post Announcement</button>
     </div>`);
 }
-
-function submitKosSave() {
+function kosSubmitSave() {
   const btn = document.getElementById('kos-save-btn');
   btn.disabled = true; btn.textContent = '⏳ Saving…';
-  API.write('update_kos', window._kosDraft, ['get_kos', 'get_announcements']).then(res => {
-    if (res.success) {
+  const d = _kosDraft;
+  const payload = {
+    version: _kosMeta.version,
+    guilds: d.guilds.map(g => ({ ref: g.ref, id: g.id, name: g.name, icon: g.icon })),
+    enemies: d.rows.map(r => ({ ref: r.ref, key: r.key, name: r.name, cls: r.cls, level: r.level, points: r.points, gref: r.gref, mainRef: r.mainRef })),
+  };
+  const reset = () => { btn.disabled = false; btn.textContent = '✓ Save & Post Announcement'; };
+  API.write('war_kos_save', payload, ['war_kos_get', 'get_announcements']).then(res => {
+    if (res && res.success) {
       toast('KOS list updated — announcement posted.', 'success');
       closeModal();
-      window._kosEditing = false;
-      window._kosDraft = null;
       renderKos();
-    } else {
-      toast(res.error || 'Error', 'error');
-      btn.disabled = false; btn.textContent = '✓ Confirm & Post Announcement';
-    }
-  }).catch(() => { toast('Network error', 'error'); btn.disabled = false; btn.textContent = '✓ Confirm & Post Announcement'; });
+    } else { if (!res || res.error !== 'needs_login') toast((res && res.error) || 'Error', 'error'); reset(); }
+  }).catch(() => { toast('Network error', 'error'); reset(); });
 }
 
 // ============================================================
@@ -4458,7 +4632,7 @@ function rosterCard(r) {
     ? escHtml(r.email)
     : `<span class="email-blurred" title="Only super admins can view member emails">${escHtml(r.email)}</span>`;
   const roleLabel = r.role ? (ROLE_LABELS[r.role] || r.role) : null;
-  const roleBadgeCls = { super_admin: 'super-admin', drops_handler: 'drops-handler', admin: 'admin', restricted: 'restricted' }[r.role] || '';
+  const roleBadgeCls = { super_admin: 'super-admin', drops_handler: 'drops-handler', admin: 'admin', pk_officer: 'pk-officer', restricted: 'restricted' }[r.role] || '';
   return `<div class="card">
     <div class="card-header">
       <div><div class="card-title" style="cursor:pointer" onclick="openMemberCharsModal('${escHtml(r.email)}')" title="View / edit characters">${escHtml(nameLabel)}</div><div class="card-meta">${emailHtml}</div></div>
@@ -4479,6 +4653,7 @@ function rosterCard(r) {
       <select class="form-select" style="font-size:.8rem;padding:.3rem .5rem;width:auto" onchange="changeMemberRole('${escHtml(r.email)}', this.value)">
         <option value="" ${!r.role?'selected':''}>Member</option>
         <option value="restricted" ${r.role==='restricted'?'selected':''}>Restricted</option>
+        <option value="pk_officer" ${r.role==='pk_officer'?'selected':''}>PK Officer</option>
         <option value="admin" ${r.role==='admin'?'selected':''}>Admin</option>
         <option value="drops_handler" ${r.role==='drops_handler'?'selected':''}>Drops Handler</option>
         <option value="super_admin" ${r.role==='super_admin'?'selected':''}>Super Admin</option>
@@ -5625,7 +5800,7 @@ async function warSettingsModal() {
     <div style="font-size:.82rem;color:var(--text-secondary);margin-bottom:.4rem">Super admins can always run them. One email per line.</div>
     <textarea class="form-textarea" id="ws-emails" style="min-height:70px">${escHtml(cfg.massAwardEmails.join('\n'))}</textarea>
     <button class="btn btn-sm btn-primary" style="margin-top:.4rem" onclick="_warSaveEmails()">Save list</button>
-    ${_wq('Enemies')}${list(cfg.enemies, 'enemy_key', 'enemy')}
+    <div style="font-size:.82rem;color:var(--text-secondary);margin-top:1rem">Enemies and their war point values are now managed on the <a href="#" style="color:var(--gold)" onclick="closeModal();showView('kos');return false">KOS List</a> page.</div>
     ${_wq('Maps')}${list(cfg.maps, 'map_key', 'map')}
     ${_wq('Bot rules')}
     <div style="display:flex;gap:.5rem;flex-wrap:wrap">

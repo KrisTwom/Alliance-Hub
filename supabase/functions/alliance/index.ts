@@ -275,8 +275,10 @@ async function updateNickname(supabase: ReturnType<typeof db>, email: string, da
 //                    (on top of baseline admin-ish access below)
 //   admin          — announcements, KOS list edits, sees the Drops
 //                    page/tables/popup UI, but cannot confirm/save a run
+//   pk_officer     — normal member PLUS can add/remove/edit rows on the KOS
+//                    list (nothing else). Sits above Member, below Admin
 //   restricted     — normal member, EXCEPT cannot submit attendance
-type Role = 'super_admin' | 'drops_handler' | 'admin' | 'restricted' | null;
+type Role = 'super_admin' | 'drops_handler' | 'admin' | 'pk_officer' | 'restricted' | null;
 
 // Request-scoped memo: db() builds a fresh client for every request, so a
 // WeakMap keyed on that client lives exactly as long as one request. A single
@@ -388,6 +390,16 @@ async function isDropsHandler(supabase: ReturnType<typeof db>, email: string): P
   if (SUPER_ADMIN_EMAILS.includes(email)) return true;
   const role = await getRole(supabase, email);
   return role === 'drops_handler' || role === 'super_admin';
+}
+
+// PK Officer: a normal member who may also edit the KOS list. Admin-or-above
+// can always edit it too (see canEditKos).
+async function isPkOfficer(supabase: ReturnType<typeof db>, email: string): Promise<boolean> {
+  const role = await getRole(supabase, email);
+  return role === 'pk_officer';
+}
+async function canEditKos(supabase: ReturnType<typeof db>, email: string): Promise<boolean> {
+  return (await isAdmin(supabase, email)) || (await isPkOfficer(supabase, email));
 }
 
 // The one and only restriction Restricted carries: no attendance submission.
@@ -546,7 +558,7 @@ async function warRpc(fn: string, args: Record<string, unknown> = {}): Promise<a
   return data;
 }
 
-type WarLevel = 'member' | 'admin' | 'super';
+type WarLevel = 'member' | 'admin' | 'super' | 'kos';
 // Proves WHO is calling (valid signed session) and that they hold the level.
 // Throws 'needs_login' (the app reacts by asking the user to sign in again).
 async function requireWar(supabase: ReturnType<typeof db>, data: Record<string, unknown>, level: WarLevel): Promise<string> {
@@ -555,6 +567,7 @@ async function requireWar(supabase: ReturnType<typeof db>, data: Record<string, 
   const email = verified.toLowerCase().trim();
   if (level === 'admin' && !(await isAdmin(supabase, email))) throw new Error('Not authorized');
   if (level === 'super' && !(await isSuperAdmin(supabase, email))) throw new Error('Not authorized');
+  if (level === 'kos' && !(await canEditKos(supabase, email))) throw new Error('Only a PK Officer or an admin can edit the KOS list.');
   return email;
 }
 
@@ -650,11 +663,11 @@ async function handleWar(supabase: ReturnType<typeof db>, action: string, data: 
     case 'war_get_config': {
       await requireWar(supabase, data, 'super');
       const w = warDb();
-      const [cfg, enemies, maps] = await Promise.all([
-        w.from('war_config').select('*'), w.from('war_enemies').select('*').order('enemy_key'), w.from('war_maps').select('*').order('map_key'),
+      const [cfg, maps] = await Promise.all([
+        w.from('war_config').select('*'), w.from('war_maps').select('*').order('map_key'),
       ]);
-      for (const r of [cfg, enemies, maps]) if (r.error) throw r.error;
-      return { config: cfg.data, enemies: enemies.data, maps: maps.data, massAwardEmails: await warMassAwardEmails() };
+      for (const r of [cfg, maps]) if (r.error) throw r.error;
+      return { config: cfg.data, maps: maps.data, massAwardEmails: await warMassAwardEmails() };
     }
 
     case 'war_enroll_character': {
@@ -725,11 +738,28 @@ async function handleWar(supabase: ReturnType<typeof db>, action: string, data: 
       return (rows || []).map((r: { discord_id: string }) => r.discord_id);
     }
 
+    // ── KOS list (merged with the war enemy list) ──────────────────
+    // war_enemies IS the KOS list now: one row per enemy account (a sub account is just another row).
+    case 'war_kos_get': {
+      const who = (await verifySession(SESSION_SECRET, data.session)) || str(data.email);
+      if (!who) return { error: 'No email provided' };
+      return await kosGet(supabase);
+    }
+    case 'war_kos_save': {
+      const actor = await requireWar(supabase, data, 'kos');
+      return await kosSave(supabase, actor, data);
+    }
+    case 'war_kos_migrate_legacy': {
+      const actor = await requireWar(supabase, data, 'super');
+      return await kosMigrateLegacy(supabase, actor);
+    }
+
     // Enemies and maps share the same shape (key, display, aliases, active); enemies also have points.
     case 'war_save_enemy':
     case 'war_save_map': {
       const actor = await requireWar(supabase, data, 'super');
       const isEnemy = action === 'war_save_enemy';
+      if (isEnemy) return { error: 'Enemies are now managed on the KOS List page.' };
       const table = isEnemy ? 'war_enemies' : 'war_maps';
       const keyCol = isEnemy ? 'enemy_key' : 'map_key';
       const key = str(data.key).toLowerCase();
@@ -935,10 +965,6 @@ Deno.serve(async (req) => {
       case 'update_event':        return ok(await updateEvent(supabase, email, data));
       case 'delete_event':        return ok(await deleteEvent(supabase, email, data.eventId as string));
 
-      // ── KOS / Off-KOS list ────────────────────────────────────
-      case 'get_kos':              return ok(await getKos(supabase, email));
-      case 'update_kos':           return ok(await updateKos(supabase, email, data));
-
       // ── Push notifications ───────────────────────────────────
       case 'save_push_subscription':   return ok(await savePushSubscription(supabase, email, data));
       case 'remove_push_subscription': return ok(await removePushSubscription(supabase, email, data));
@@ -1112,6 +1138,8 @@ async function getCurrentUser(supabase: ReturnType<typeof db>, email: string) {
     isSuperAdmin: (await isSuperAdmin(supabase, email)),
     isDropsHandler: (await isDropsHandler(supabase, email)),
     isRestricted: (await isRestricted(supabase, email)),
+    isPkOfficer: (await isPkOfficer(supabase, email)),
+    canEditKos: (await canEditKos(supabase, email)),
     role: SUPER_ADMIN_EMAILS.includes(email) ? 'super_admin' : (role || null),
     status: rosterRow?.status || 'unregistered',
     nickname: rosterRow?.nickname || '',
@@ -1247,7 +1275,7 @@ async function getRosterAdmin(supabase: ReturnType<typeof db>, email: string) {
   }));
 }
 
-const ASSIGNABLE_ROLES = ['super_admin', 'drops_handler', 'admin', 'restricted'] as const;
+const ASSIGNABLE_ROLES = ['super_admin', 'drops_handler', 'admin', 'pk_officer', 'restricted'] as const;
 
 // Only a super admin can grant or revoke roles — this is the "unique
 // permission" that sits alongside Inventory/Payouts/Roster access.
@@ -3912,130 +3940,291 @@ async function deleteEvent(supabase: ReturnType<typeof db>, email: string, event
 }
 
 // ============================================================
-//  KOS / OFF-KOS LIST
-//  Single-row table (id=1), same pattern as window_resets. Readable
-//  by every signed-in member; only admin-or-above (Admin, Drops
-//  Handler, Super Admin) can save changes. Every save posts an
-//  automatic announcement summarizing exactly what changed, who
-//  changed it, and when (via _postSystemAnnouncement, whose insert
-//  already stamps created_at — that's the timestamp shown).
+//  KOS LIST  (merged with the war-points enemy list)
+//
+//  One row per enemy ACCOUNT in the war project's `war_enemies` table; a sub
+//  account is simply another row with its own points (optionally pointing at
+//  its main through main_key, which only feeds the Info popup). Guilds live in
+//  `war_guilds`; a row with guild_id = null is "Unassigned".
+//
+//  Readable by every signed-in member. Writable by a PK Officer or admin-or-
+//  above, always with a verified session. The editor works on a draft in the
+//  browser and sends the WHOLE draft (guilds + enemies) in one save; the server
+//  diffs it against the database, writes only what changed, and posts ONE
+//  announcement describing the change (same behaviour the old KOS list had).
+//  A `version` string guards against two people overwriting each other.
 // ============================================================
-interface KosIndividual { name: string; subAccounts: string[]; }
-interface KosState {
-  guilds: string[];
-  individuals: KosIndividual[];
-  offGuilds: string[];
-  offIndividuals: KosIndividual[];
+const KOS_CLASSES = ['warrior', 'ranger', 'magician', 'breaker'];
+
+function kosVersion(guilds: any[], enemies: any[]): string {
+  const maxTs = (rows: any[]) => rows.reduce((m, r) => (r.updated_at && String(r.updated_at) > m ? String(r.updated_at) : m), '');
+  return `${enemies.length}:${maxTs(enemies)}|${guilds.length}:${maxTs(guilds)}`;
 }
 
-function _normalizeKos(raw: Record<string, unknown> | null): KosState {
-  const cleanNames = (arr: unknown): string[] =>
-    Array.isArray(arr) ? arr.map(s => String(s).trim()).filter(Boolean) : [];
-  const cleanIndividuals = (arr: unknown): KosIndividual[] =>
-    Array.isArray(arr) ? arr.map((it: any) => ({
-      name: String(it?.name || '').trim(),
-      subAccounts: Array.isArray(it?.subAccounts) ? it.subAccounts.map((s: unknown) => String(s).trim()).filter(Boolean) : [],
-    })).filter(it => it.name) : [];
+function kosSlug(name: string): string {
+  const base = name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 20);
+  return base || 'x';
+}
+
+async function kosGet(supabase: ReturnType<typeof db>) {
+  const w = warDb();
+  const [g, e] = await Promise.all([
+    w.from('war_guilds').select('id, name, icon, sort_order, updated_at').order('sort_order').order('name').range(0, 199),
+    w.from('war_enemies').select('enemy_key, display, class, level, points, guild_id, main_key, updated_at, updated_by')
+      .eq('active', true).order('display').range(0, 999),
+  ]);
+  if (g.error) throw g.error;
+  if (e.error) throw e.error;
+  const guilds = g.data || [], enemies = e.data || [];
+  let latest: any = null;
+  for (const r of enemies) if (r.updated_at && (!latest || String(r.updated_at) > String(latest.updated_at))) latest = r;
+  let updatedByIgn: string | null = null;
+  const by = latest?.updated_by ? String(latest.updated_by).replace(/^hub:/, '') : '';
+  if (by && by.includes('@')) updatedByIgn = (await resolveDisplayNames(supabase, [by]))[by]?.display || 'Alliance Admin';
   return {
-    guilds:         cleanNames(raw?.guilds),
-    individuals:    cleanIndividuals(raw?.individuals),
-    offGuilds:      cleanNames(raw?.offGuilds ?? raw?.off_guilds),
-    offIndividuals: cleanIndividuals(raw?.offIndividuals ?? raw?.off_individuals),
+    guilds: guilds.map((x: any) => ({ id: x.id, name: x.name, icon: x.icon || '', sort: x.sort_order })),
+    enemies: enemies.map((x: any) => ({
+      key: x.enemy_key, name: x.display, cls: x.class || '', level: x.level ?? null,
+      points: x.points, guildId: x.guild_id ?? null, mainKey: x.main_key || '',
+    })),
+    version: kosVersion(guilds, enemies),
+    updatedAt: latest?.updated_at || null,
+    updatedByIgn,
   };
 }
 
-async function getKos(supabase: ReturnType<typeof db>, email: string) {
-  if (!email) return { error: 'No email provided' };
-  const { data, error } = await supabase.from('kos_data')
-    .select('guilds, individuals, off_guilds, off_individuals, updated_at, updated_by')
-    .eq('id', 1).maybeSingle();
-  if (error) throw error;
-  const state = _normalizeKos(data ? {
-    guilds: data.guilds, individuals: data.individuals,
-    offGuilds: data.off_guilds, offIndividuals: data.off_individuals,
-  } : null);
-  const displayByEmail = data?.updated_by ? await resolveDisplayNames(supabase, [data.updated_by]) : {};
-  return {
-    ...state,
-    updatedAt: data?.updated_at || null,
-    updatedByIgn: data?.updated_by ? (displayByEmail[data.updated_by]?.display || 'Alliance Admin') : null,
-  };
-}
+const KOS_ICON_RE = /^[A-Za-z0-9_\-]{1,40}\.(png|webp|jpg|jpeg)$/;
 
-// Diffs two name lists (guild names, or individual names) into
-// human-readable added/removed bullet lines for the auto-announcement.
-function _diffNameList(label: string, before: string[], after: string[]): string[] {
-  const beforeSet = new Set(before);
-  const afterSet  = new Set(after);
-  const added   = after.filter(n => !beforeSet.has(n));
-  const removed = before.filter(n => !afterSet.has(n));
-  const lines: string[] = [];
-  added.forEach(n   => lines.push(`+ Added ${label}: ${n}`));
-  removed.forEach(n => lines.push(`− Removed ${label}: ${n}`));
-  return lines;
-}
+async function kosSave(supabase: ReturnType<typeof db>, actor: string, data: Record<string, unknown>) {
+  const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+  const toInt = (v: unknown): number => (typeof v === 'number' && Number.isInteger(v) ? v
+    : (typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? parseInt(v, 10) : NaN));
+  const rawG: any[] = Array.isArray(data.guilds) ? data.guilds : [];
+  const rawE: any[] = Array.isArray(data.enemies) ? data.enemies : [];
+  if (rawG.length > 60) return { error: 'Too many guilds (max 60).' };
+  if (rawE.length > 600) return { error: 'Too many rows (max 600).' };
 
-function _diffIndividualList(label: string, before: KosIndividual[], after: KosIndividual[]): string[] {
-  const beforeMap = new Map(before.map(i => [i.name, i]));
-  const afterMap  = new Map(after.map(i => [i.name, i]));
-  const lines: string[] = [];
-  after.forEach(a => {
-    const b = beforeMap.get(a.name);
-    if (!b) {
-      lines.push(`+ Added ${label}: ${a.name}${a.subAccounts.length ? ` (alts: ${a.subAccounts.join(', ')})` : ''}`);
-    } else {
-      const bSubs = new Set(b.subAccounts);
-      const aSubs = new Set(a.subAccounts);
-      const addedSubs   = a.subAccounts.filter(s => !bSubs.has(s));
-      const removedSubs = b.subAccounts.filter(s => !aSubs.has(s));
-      if (addedSubs.length)   lines.push(`+ Added alt(s) to ${a.name} (${label}): ${addedSubs.join(', ')}`);
-      if (removedSubs.length) lines.push(`− Removed alt(s) from ${a.name} (${label}): ${removedSubs.join(', ')}`);
+  const w = warDb();
+  const [gq, eq, iq] = await Promise.all([
+    w.from('war_guilds').select('*'),
+    w.from('war_enemies').select('*').eq('active', true),
+    w.from('war_enemies').select('enemy_key, display, active'),
+  ]);
+  for (const r of [gq, eq, iq]) if (r.error) throw r.error;
+  const curG: any[] = gq.data || [], curE: any[] = eq.data || [], allE: any[] = iq.data || [];
+  if (str(data.version) !== kosVersion(curG, curE)) {
+    return { error: 'The KOS list was changed by someone else while you were editing. Reload the page and redo your changes.' };
+  }
+
+  // ── validate guilds ──
+  const curGById = new Map(curG.map((g: any) => [Number(g.id), g]));
+  const gNames = new Set<string>();
+  const guilds: { ref: string; id: number | null; name: string; icon: string; sort: number }[] = [];
+  const seenGRefs = new Set<string>();
+  for (let i = 0; i < rawG.length; i++) {
+    const g = rawG[i] || {};
+    const ref = str(g.ref), name = str(g.name), icon = str(g.icon);
+    if (!ref || seenGRefs.has(ref)) return { error: 'Invalid guild list.' };
+    seenGRefs.add(ref);
+    if (!name || name.length > 30) return { error: 'Guild names must be 1-30 characters.' };
+    if (gNames.has(name.toLowerCase())) return { error: `Guild "${name}" appears twice.` };
+    gNames.add(name.toLowerCase());
+    if (icon && !KOS_ICON_RE.test(icon)) return { error: `Guild icon "${icon}" must be a file name like puff_symbol.png.` };
+    const id = g.id === null || g.id === undefined || g.id === '' ? null : toInt(g.id);
+    if (id !== null && !curGById.has(id)) return { error: `Guild "${name}" no longer exists. Reload the page.` };
+    guilds.push({ ref, id, name, icon, sort: i });
+  }
+
+  // ── validate rows ──
+  const curEByKey = new Map(curE.map((e: any) => [String(e.enemy_key), e]));
+  const inactiveByName = new Map(allE.filter((e: any) => !e.active).map((e: any) => [String(e.display).toLowerCase(), String(e.enemy_key)]));
+  const usedKeys = new Set(allE.map((e: any) => String(e.enemy_key)));
+  const guildRefs = new Set(guilds.map(g => g.ref));
+  type Row = { ref: string; key: string | null; name: string; cls: string | null; level: number | null; points: number; gref: string; mainRef: string };
+  const rows: Row[] = [];
+  const seenRefs = new Set<string>(), seenNames = new Set<string>();
+  for (const r of rawE) {
+    const ref = str(r?.ref), name = str(r?.name);
+    if (!ref || seenRefs.has(ref)) return { error: 'Invalid row list.' };
+    seenRefs.add(ref);
+    if (!name || name.length > 30) return { error: 'Names must be 1-30 characters.' };
+    if (seenNames.has(name.toLowerCase())) return { error: `"${name}" is listed twice. Every account needs a unique name.` };
+    seenNames.add(name.toLowerCase());
+    const cls = str(r.cls).toLowerCase();
+    if (cls && !KOS_CLASSES.includes(cls)) return { error: `${name}: unknown class "${cls}".` };
+    let level: number | null = null;
+    if (r.level !== null && r.level !== undefined && r.level !== '') {
+      level = toInt(r.level);
+      if (!Number.isInteger(level) || level < 1 || level > 999) return { error: `${name}: level must be a whole number from 1 to 999.` };
     }
-  });
-  before.forEach(b => {
-    if (!afterMap.has(b.name)) lines.push(`− Removed ${label}: ${b.name}`);
-  });
-  return lines;
+    const points = r.points === '' || r.points === null || r.points === undefined ? 0 : toInt(r.points);
+    if (!Number.isInteger(points) || points < 0 || points > 1000) return { error: `${name}: war points must be a whole number from 0 to 1000.` };
+    const gref = str(r.gref);
+    if (gref && !guildRefs.has(gref)) return { error: `${name}: its guild no longer exists.` };
+    const key = r.key ? str(r.key) : null;
+    if (key && !curEByKey.has(key)) return { error: `"${name}" was removed by someone else. Reload the page.` };
+    rows.push({ ref, key, name, cls: cls || null, level, points, gref, mainRef: str(r.mainRef) });
+  }
+  const byRef = new Map(rows.map(r => [r.ref, r]));
+  for (const r of rows) {
+    if (!r.mainRef) continue;
+    const m = byRef.get(r.mainRef);
+    if (!m) return { error: `${r.name}: its main account was removed. Clear the main account or keep that row.` };
+    if (m === r) return { error: `${r.name} cannot be its own main account.` };
+    if (m.mainRef) return { error: `${r.name}: ${m.name} is itself a sub account. A sub account's main must be a main account.` };
+  }
+
+  // ── keys for new rows (re-using the key of a removed row with the same name) ──
+  for (const r of rows) {
+    if (r.key) continue;
+    const reuse = inactiveByName.get(r.name.toLowerCase());
+    if (reuse && !rows.some(x => x.key === reuse)) { r.key = reuse; continue; }
+    const base = kosSlug(r.name);
+    let k = base, n = 1;
+    while (usedKeys.has(k)) { n++; k = `${base}_${n}`; }
+    usedKeys.add(k);
+    r.key = k;
+  }
+  const keyOfRef = new Map(rows.map(r => [r.ref, r.key as string]));
+
+  // ── guild writes (delete first so a rename can reuse a freed name) ──
+  const lines: string[] = [];
+  const keepIds = new Set(guilds.filter(g => g.id !== null).map(g => g.id as number));
+  for (const g of curG) {
+    if (!keepIds.has(Number(g.id))) {
+      const { error } = await w.from('war_guilds').delete().eq('id', g.id);
+      if (error) throw error;
+      lines.push(`− Removed guild: ${g.name}`);
+    }
+  }
+  const now = new Date().toISOString();
+  const guildIdByRef = new Map<string, number>();
+  for (const g of guilds) {
+    if (g.id !== null) {
+      guildIdByRef.set(g.ref, g.id);
+      const cur: any = curGById.get(g.id);
+      const changed = cur.name !== g.name || (cur.icon || '') !== g.icon || Number(cur.sort_order) !== g.sort;
+      if (changed) {
+        const { error } = await w.from('war_guilds').update({ name: g.name, icon: g.icon || null, sort_order: g.sort, updated_at: now }).eq('id', g.id);
+        if (error) throw error;
+        if (cur.name !== g.name) lines.push(`~ Renamed guild ${cur.name} → ${g.name}`);
+        else if ((cur.icon || '') !== g.icon) lines.push(`~ Changed the icon of guild ${g.name}`);
+      }
+    }
+  }
+  for (const g of guilds) {
+    if (g.id === null) {
+      const { data: ins, error } = await w.from('war_guilds').insert({ name: g.name, icon: g.icon || null, sort_order: g.sort, updated_at: now }).select('id').single();
+      if (error) throw error;
+      guildIdByRef.set(g.ref, (ins as any).id);
+      lines.push(`+ Added guild: ${g.name}`);
+    }
+  }
+  const guildName = (id: number | null) => (id === null ? 'Unassigned' : (guilds.find(g => guildIdByRef.get(g.ref) === id)?.name || 'Unassigned'));
+  const clsLabel = (c: string | null) => (c ? c[0].toUpperCase() + c.slice(1) : '—');
+
+  // ── row writes ──
+  const upserts: Record<string, unknown>[] = [];
+  const keepKeys = new Set(rows.map(r => r.key as string));
+  for (const r of rows) {
+    const gid = r.gref ? (guildIdByRef.get(r.gref) ?? null) : null;
+    const mainKey = r.mainRef ? keyOfRef.get(r.mainRef) || null : null;
+    const cur: any = r.key ? curEByKey.get(r.key) : null;
+    const rec = { enemy_key: r.key, display: r.name, class: r.cls, level: r.level, points: r.points, guild_id: gid, main_key: mainKey,
+                  aliases: [] as string[], active: true, updated_at: now, updated_by: 'hub:' + actor };
+    if (!cur) {
+      upserts.push(rec);
+      lines.push(`+ Added ${guildName(gid)}: ${r.name} (${clsLabel(r.cls)}${r.level ? ' Lv' + r.level : ''}, ${r.points} pts${mainKey ? `, sub of ${rows.find(x => x.key === mainKey)?.name}` : ''})`);
+      continue;
+    }
+    const diffs: string[] = [];
+    if (cur.display !== r.name) diffs.push(`renamed from ${cur.display}`);
+    if ((cur.class || null) !== r.cls) diffs.push(`class ${clsLabel(cur.class || null)} → ${clsLabel(r.cls)}`);
+    if ((cur.level ?? null) !== r.level) diffs.push(`level ${cur.level ?? '—'} → ${r.level ?? '—'}`);
+    if (Number(cur.points) !== r.points) diffs.push(`war points ${cur.points} → ${r.points}`);
+    if ((cur.guild_id ?? null) !== gid) diffs.push(`guild ${guildName(cur.guild_id ?? null)} → ${guildName(gid)}`);
+    if ((cur.main_key || null) !== mainKey) diffs.push(mainKey ? `now a sub of ${rows.find(x => x.key === mainKey)?.name}` : 'no longer a sub account');
+    if (diffs.length) { upserts.push(rec); lines.push(`~ ${r.name}: ${diffs.join(', ')}`); }
+  }
+  // Rows missing from the draft are removed. A row that old submissions still point at cannot be hard-deleted
+  // (foreign key), so it is hidden instead; adding the same name later brings it back.
+  const removed: any[] = curE.filter((e: any) => !keepKeys.has(String(e.enemy_key)));
+  if (!upserts.length && !removed.length && !lines.length) return { error: 'No changes detected.' };
+
+  // Rows are removed before upserting so a name freed by a removal can be reused in the same save.
+  for (const e of removed) {
+    const { error } = await w.from('war_enemies').delete().eq('enemy_key', e.enemy_key);
+    if (error) {
+      if ((error as any).code === '23503') {
+        const r2 = await w.from('war_enemies').update({ active: false, main_key: null, updated_at: now, updated_by: 'hub:' + actor }).eq('enemy_key', e.enemy_key);
+        if (r2.error) throw r2.error;
+      } else throw error;
+    }
+    lines.push(`− Removed ${guildName(e.guild_id ?? null)}: ${e.display}`);
+  }
+  for (let i = 0; i < upserts.length; i += 100) {
+    const { error } = await w.from('war_enemies').upsert(upserts.slice(i, i + 100), { onConflict: 'enemy_key' });
+    if (error) throw error;
+  }
+
+  await warRpc('war_log_audit', { p_actor: 'hub:' + actor, p_action: 'kos_save', p_target_type: 'kos', p_target_id: 'list',
+    p_details: { changes: lines.length, rows_written: upserts.length, rows_removed: removed.length } });
+
+  const initiatorDisplay = (await resolveDisplayNames(supabase, [actor]))[actor]?.display || 'an admin';
+  const shown = lines.length > 30 ? [...lines.slice(0, 30), `…and ${lines.length - 30} more changes`] : lines;
+  await _postSystemAnnouncement(supabase, '⚔️ KOS List Updated', `${shown.join('\n')}\n\nUpdated by ${initiatorDisplay}.`);
+  return { success: true, changeCount: lines.length };
 }
 
-async function updateKos(supabase: ReturnType<typeof db>, email: string, data: Record<string, unknown>) {
-  if (!(await isAdmin(supabase, email))) return { error: 'Only an admin can edit the KOS list.' };
-
-  const next = _normalizeKos(data);
-
-  const { data: existing, error: fe } = await supabase.from('kos_data')
-    .select('guilds, individuals, off_guilds, off_individuals')
-    .eq('id', 1).maybeSingle();
-  if (fe) throw fe;
-  const prev = _normalizeKos(existing ? {
-    guilds: existing.guilds, individuals: existing.individuals,
-    offGuilds: existing.off_guilds, offIndividuals: existing.off_individuals,
-  } : null);
-
-  const changeLines = [
-    ..._diffNameList('KOS guild', prev.guilds, next.guilds),
-    ..._diffIndividualList('KOS individual', prev.individuals, next.individuals),
-    ..._diffNameList('Off-KOS guild', prev.offGuilds, next.offGuilds),
-    ..._diffIndividualList('Off-KOS individual', prev.offIndividuals, next.offIndividuals),
-  ];
-
-  if (!changeLines.length) return { error: 'No changes detected.' };
-
-  const now = new Date().toISOString();
-  const { error } = await supabase.from('kos_data').upsert({
-    id: 1,
-    guilds: next.guilds, individuals: next.individuals,
-    off_guilds: next.offGuilds, off_individuals: next.offIndividuals,
-    updated_at: now, updated_by: email,
-  });
+// One-time, safe to re-run: copies the OLD kos_data (main project) into the new KOS table.
+// KOS guild names become guilds; every individual and every old sub account becomes its own
+// row in "Unassigned" with 0 points (sub accounts point at their main). Names that already
+// exist are skipped, so re-running adds nothing twice. Off-KOS entries are NOT imported.
+async function kosMigrateLegacy(supabase: ReturnType<typeof db>, actor: string) {
+  const { data: k, error } = await supabase.from('kos_data').select('guilds, individuals').eq('id', 1).maybeSingle();
   if (error) throw error;
+  if (!k) return { error: 'No old KOS list found (kos_data is empty or already removed).' };
+  const clean = (v: unknown) => String(v ?? '').trim().slice(0, 30);
+  const w = warDb();
+  const [gq, eq] = await Promise.all([w.from('war_guilds').select('id, name, sort_order'), w.from('war_enemies').select('enemy_key, display')]);
+  if (gq.error) throw gq.error;
+  if (eq.error) throw eq.error;
+  const guildNames = new Set((gq.data || []).map((g: any) => String(g.name).toLowerCase()));
+  const usedKeys = new Set((eq.data || []).map((e: any) => String(e.enemy_key)));
+  const keyByName = new Map<string, string>((eq.data || []).map((e: any) => [String(e.display).toLowerCase(), String(e.enemy_key)] as [string, string]));
+  let nextSort = (gq.data || []).reduce((m: number, g: any) => Math.max(m, Number(g.sort_order) || 0), -1) + 1;
+  const now = new Date().toISOString();
+  let guildsAdded = 0, rowsAdded = 0, skipped = 0;
 
-  const initiatorDisplay = (await resolveDisplayNames(supabase, [email]))[email]?.display || 'an admin';
-  await _postSystemAnnouncement(
-    supabase,
-    '⚔️ KOS List Updated',
-    `${changeLines.join('\n')}\n\nUpdated by ${initiatorDisplay}.`,
-  );
-
-  return { success: true, changeCount: changeLines.length };
+  for (const raw of Array.isArray(k.guilds) ? k.guilds : []) {
+    const name = clean(raw);
+    if (!name || guildNames.has(name.toLowerCase())) continue;
+    const { error: ge } = await w.from('war_guilds').insert({ name, sort_order: nextSort++, updated_at: now });
+    if (ge) throw ge;
+    guildNames.add(name.toLowerCase());
+    guildsAdded++;
+  }
+  const newKey = (name: string) => { const base = kosSlug(name); let key = base, n = 1; while (usedKeys.has(key)) { n++; key = `${base}_${n}`; } usedKeys.add(key); return key; };
+  const add = async (name: string, mainKey: string | null): Promise<string> => {
+    const ex = keyByName.get(name.toLowerCase());
+    if (ex) { skipped++; return ex; }
+    const key = newKey(name);
+    const { error: ie } = await w.from('war_enemies').insert({ enemy_key: key, display: name, points: 0, main_key: mainKey, aliases: [], active: true, updated_at: now, updated_by: 'hub:' + actor });
+    if (ie) throw ie;
+    keyByName.set(name.toLowerCase(), key);
+    rowsAdded++;
+    return key;
+  };
+  for (const ind of Array.isArray(k.individuals) ? k.individuals : []) {
+    const name = clean((ind as any)?.name);
+    if (!name) continue;
+    const mainKey = await add(name, null);
+    for (const s of Array.isArray((ind as any)?.subAccounts) ? (ind as any).subAccounts : []) {
+      const sn = clean(s);
+      if (sn) await add(sn, mainKey);
+    }
+  }
+  await warRpc('war_log_audit', { p_actor: 'hub:' + actor, p_action: 'kos_migrate_legacy', p_target_type: 'kos', p_target_id: 'list',
+    p_details: { guildsAdded, rowsAdded, skipped } });
+  return { success: true, guildsAdded, rowsAdded, skipped };
 }

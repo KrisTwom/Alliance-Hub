@@ -228,6 +228,7 @@ html,body {
 /* ── ROLE BADGE ─────────────────────────── */
 .role-badge { font-size:.7rem; font-weight:700; letter-spacing:.1em; padding:2px 8px; border-radius:99px; background:var(--gold-glow); border:1px solid var(--gold-dim); color:var(--gold); display:inline-block; }
 .role-badge.admin { background:rgba(91,156,246,.15); border-color:var(--gold-dim); color:var(--gold); }
+.role-badge.pk-officer { background:rgba(239,68,68,.12); border-color:rgba(239,68,68,.45); color:#F87171; }
 
 /* ── CHAR SWITCHER ───────────────────────── */
 .char-select { background:var(--bg-raised); border: 1px solid var(--border-mid); color:var(--text-primary); font-family:var(--font-body); font-size:.85rem; padding:.3rem .7rem; border-radius:var(--radius); cursor:pointer; outline:none; }
@@ -377,46 +378,45 @@ html,body {
 .card-title  { font-family:var(--font-display); font-size:.95rem; color:var(--text-primary); letter-spacing:.05em; font-weight:600; }
 .card-meta   { font-size:.8rem; color:var(--text-secondary); margin-top:.2rem; }
 
-/* ── KOS SECTION GLOW (each wraps one shape — guilds card, or the
-   individuals dropdown — separately, so the two glows stay visually
-   distinct instead of one shadow bridging the gap between them) ── */
-.kos-glow-wrap { border-radius:22px; margin-bottom:.75rem; }
-.kos-glow-wrap:last-child { margin-bottom:1rem; }
-.kos-glow-wrap.kos-glow-red  { box-shadow:0 0 32px 2px var(--danger-glow); }
-.kos-glow-wrap.kos-glow-green { box-shadow:0 0 32px 2px var(--success-glow); }
-
-/* ── COLLAPSIBLE (KOS individuals, etc.) ──── */
-.kos-individuals-details { margin-bottom:0; }
-.kos-individuals-summary {
-  display:flex; align-items:center; justify-content:space-between;
-  cursor:pointer; list-style:none; padding:.7rem 1rem;
-  background:var(--bg-card); border:1px solid var(--border);
-  border-radius:16px; user-select:none; transition:.2s;
-}
-.kos-individuals-summary::-webkit-details-marker { display:none; }
-.kos-individuals-summary:hover { border-color:var(--border-mid); }
-.kos-individuals-caret { display:inline-block; color:var(--gold); font-size:.8rem; transition:transform .2s; transform:rotate(0deg); }
-.kos-individuals-details[open] > .kos-individuals-summary { border-radius:16px 16px 0 0; border-bottom-color:transparent; }
-.kos-individuals-details[open] .kos-individuals-caret { transform:rotate(90deg); }
-/* When expanded, give the body its own bottom-rounded, bordered shell so it
-   visually reads as one continuous rounded container with the summary above
-   it, instead of the summary's corners just getting chopped off. */
-.kos-individuals-body { padding-top:.6rem; }
-.kos-individuals-details[open] .kos-individuals-body {
-  background:var(--bg-card); border:1px solid var(--border); border-top:none;
-  border-radius:0 0 16px 16px; padding:.75rem .85rem .85rem;
-}
-
-/* ── KOS INDIVIDUAL (character) CARD ────────
-   Deliberately smaller/lighter than .card so the nesting reads clearly:
-   Individuals (container) > Characters (this) > Subs (chips). ── */
-.kos-individual-card {
-  background:var(--bg-raised); border:1px solid var(--border);
-  border-radius:12px; padding:.6rem .75rem; margin-bottom:.5rem;
-  box-shadow:none;
-}
-.kos-individual-card:last-child { margin-bottom:0; }
-.kos-individual-card:hover { transform:none; border-color:var(--border-mid); }
+/* ── KOS LIST (one table per guild) ───────── */
+.kos-edit-bar { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin-bottom:.9rem; padding:.6rem .75rem; background:var(--bg-card); border:1px dashed var(--border-mid); border-radius:14px; }
+.kos-group { margin-bottom:1.1rem; border:1px solid var(--border); border-radius:18px; background:var(--bg-card); overflow:hidden; }
+.kos-group-head { display:flex; align-items:center; justify-content:space-between; gap:.5rem; padding:.7rem .9rem; background:var(--bg-raised); border-bottom:1px solid var(--border); }
+.kos-group-title { display:flex; align-items:center; gap:.55rem; font-weight:700; letter-spacing:.06em; color:var(--text-secondary); min-width:0; }
+.kos-group-title span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kos-count { min-width:2rem; text-align:center; padding:.15rem .65rem; border-radius:99px; font-weight:700; font-size:.85rem; color:var(--danger); background:var(--danger-glow); border:1px solid rgba(239,68,68,.4); }
+.kos-scroll { border:none; border-radius:0; }
+.kos-table { min-width:0; table-layout:fixed; font-size:.85rem; }
+.kos-table th, .kos-table td { padding:.55rem .4rem; }
+.kos-table th:first-child, .kos-table td:first-child { padding-left:.75rem; }
+.kos-table th:last-child, .kos-table td:last-child { padding-right:.75rem; }
+.kos-table th.kos-sortable { cursor:pointer; user-select:none; }
+.kos-table th.kos-sortable:hover { color:var(--gold); }
+.kos-sort-arrow { margin-left:.2rem; font-size:.6rem; color:var(--gold); }
+.kos-table .kos-c-guild { width:24%; }
+.kos-table .kos-c-name  { width:27%; font-weight:600; }
+.kos-table .kos-c-class { width:11%; text-align:center; }
+.kos-table .kos-c-lvl   { width:9%; text-align:center; }
+.kos-table .kos-c-info  { width:11%; text-align:center; }
+.kos-table .kos-c-pts   { width:11%; text-align:right; color:var(--gold); font-weight:700; }
+.kos-table .kos-c-edit  { width:96px; white-space:nowrap; text-align:right; }
+.kos-table th.kos-c-class, .kos-table th.kos-c-lvl, .kos-table th.kos-c-info { text-align:center; }
+.kos-table th.kos-c-pts { text-align:right; }
+.kos-guild-cell { display:flex; align-items:center; gap:.4rem; color:var(--gold); font-weight:600; min-width:0; }
+.kos-guild-cell span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kos-guild-icon { border-radius:4px; object-fit:contain; flex-shrink:0; }
+.kos-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kos-sub-tag { font-size:.68rem; font-weight:500; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kos-class-img { object-fit:contain; image-rendering:auto; vertical-align:middle; }
+.kos-class-fallback { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:6px; background:var(--bg-raised); border:1px solid var(--border-mid); font-size:.75rem; font-weight:700; color:var(--text-secondary); }
+.kos-class-none { color:var(--text-muted); }
+.kos-info-btn { width:28px; height:28px; border-radius:50%; border:1px solid var(--border-mid); background:transparent; color:var(--gold); font-weight:700; font-family:serif; font-style:italic; cursor:pointer; }
+.kos-info-btn:hover { background:var(--gold-glow); border-color:var(--gold); }
+.kos-empty { padding:.9rem 1rem; color:var(--text-muted); font-size:.85rem; }
+.kos-info-grid { display:grid; grid-template-columns:1fr 1fr; gap:.7rem 1rem; margin:.4rem 0 .2rem; }
+.kos-info-k { font-size:.7rem; letter-spacing:.1em; text-transform:uppercase; color:var(--text-muted); margin-bottom:.15rem; }
+.kos-info-line { display:flex; align-items:center; gap:.5rem; padding:.45rem .6rem; background:var(--bg-raised); border:1px solid var(--border); border-radius:10px; margin-bottom:.35rem; font-size:.88rem; }
+.kos-coming-soon { padding:.8rem; text-align:center; color:var(--text-muted); font-size:.85rem; border:1px dashed var(--border-mid); border-radius:12px; }
 
 /* ── SCROLLABLE TABLE ────────────────────── */
 .table-scroll { width:100%; overflow-x:auto; border-radius:var(--radius-lg); border:1px solid var(--border); -webkit-overflow-scrolling:touch; }
