@@ -4099,6 +4099,13 @@ async function kosSave(supabase: ReturnType<typeof db>, actor: string, data: Rec
   }
   const now = new Date().toISOString();
   const guildIdByRef = new Map<string, number>();
+  // A swap (A→B while B→A) would trip the unique-name index halfway through, so every guild whose name
+  // changes is first parked on a temporary name; the loop below then writes the real names.
+  const renamedGuilds = guilds.filter(g => g.id !== null && (curGById.get(g.id as number) as any).name !== g.name);
+  for (const g of renamedGuilds) {
+    const { error } = await w.from('war_guilds').update({ name: `~${g.id}` }).eq('id', g.id);
+    if (error) throw error;
+  }
   for (const g of guilds) {
     if (g.id !== null) {
       guildIdByRef.set(g.ref, g.id);
@@ -4106,7 +4113,10 @@ async function kosSave(supabase: ReturnType<typeof db>, actor: string, data: Rec
       const changed = cur.name !== g.name || (cur.icon || '') !== g.icon || Number(cur.sort_order) !== g.sort;
       if (changed) {
         const { error } = await w.from('war_guilds').update({ name: g.name, icon: g.icon || null, sort_order: g.sort, updated_at: now }).eq('id', g.id);
-        if (error) throw error;
+        if (error) {
+          for (const rg of renamedGuilds) await w.from('war_guilds').update({ name: (curGById.get(rg.id as number) as any).name }).eq('id', rg.id); // put the old names back
+          throw error;
+        }
         if (cur.name !== g.name) lines.push(`~ Renamed guild ${cur.name} → ${g.name}`);
         else if ((cur.icon || '') !== g.icon) lines.push(`~ Changed the icon of guild ${g.name}`);
       }
@@ -4162,9 +4172,19 @@ async function kosSave(supabase: ReturnType<typeof db>, actor: string, data: Rec
     }
     lines.push(`− Removed ${guildName(e.guild_id ?? null)}: ${e.display}`);
   }
+  // Same swap problem for names (Fuego → Etna while Etna → Fuego): park every row whose name changes on a
+  // temporary name first, then write the real values. If the real write fails, the old names are restored.
+  const renamedRows = upserts.filter(u => curEByKey.has(String(u.enemy_key)) && (curEByKey.get(String(u.enemy_key)) as any).display !== u.display);
+  for (const u of renamedRows) {
+    const { error } = await w.from('war_enemies').update({ display: `~${u.enemy_key}` }).eq('enemy_key', u.enemy_key);
+    if (error) throw error;
+  }
   for (let i = 0; i < upserts.length; i += 100) {
     const { error } = await w.from('war_enemies').upsert(upserts.slice(i, i + 100), { onConflict: 'enemy_key' });
-    if (error) throw error;
+    if (error) {
+      for (const u of renamedRows) await w.from('war_enemies').update({ display: (curEByKey.get(String(u.enemy_key)) as any).display }).eq('enemy_key', u.enemy_key);
+      throw error;
+    }
   }
 
   await warRpc('war_log_audit', { p_actor: 'hub:' + actor, p_action: 'kos_save', p_target_type: 'kos', p_target_id: 'list',
